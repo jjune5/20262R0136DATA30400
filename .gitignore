@@ -1,0 +1,12 @@
+/.venv/
+/data/
+/outputs/
+/project_release.zip
+*_final.csv
+AWS_SageMaker_Account.xlsx
+User_IDs.xlsx
+.env
+.DS_Store
+__pycache__/
+.ipynb_checkpoints/
+*.py[cod]
