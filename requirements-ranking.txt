@@ -1,0 +1,4 @@
+# SageMaker conda_pytorch 환경에서 설치한다.
+-r requirements.txt
+torch>=2.4
+transformers==4.49.0

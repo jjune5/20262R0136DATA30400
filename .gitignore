@@ -10,3 +10,4 @@ User_IDs.xlsx
 __pycache__/
 .ipynb_checkpoints/
 *.py[cod]
+/course_materials/
