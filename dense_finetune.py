@@ -8,12 +8,12 @@ import argparse
 import json
 import time
 
+import matchlib as M  # first: sets HF_HOME before transformers is imported
+
 import numpy as np
 import torch
 from torch.nn import functional as F
 from transformers import AutoModel, AutoTokenizer
-
-import matchlib as M
 
 
 def parse():
@@ -40,8 +40,11 @@ def parse():
     p.add_argument('--pseudo', default=None, help='.npz with query (global row) and item (product row) pseudo-labels')
     p.add_argument('--bench', type=int, default=0, help='run N steps, report speed and memory, exit')
     p.add_argument('--no-export', action='store_true')
-    p.add_argument('--select', default='dev_excl', choices=['dev', 'dev_excl'],
-                   help='checkpoint selection: dev Recall@10 over the full catalog or with the link-consistency filter')
+    p.add_argument('--overwrite', action='store_true', help='allow reusing a --name that already has checkpoints')
+    p.add_argument('--select', default='dev', choices=['dev', 'dev_excl'],
+                   help='checkpoint selection: dev Recall@10 over the full catalog (default). dev_excl removes training '
+                        'products from the pool; it is a diagnostic only, because about half of the test queries were '
+                        'found to target a training product')
     p.add_argument('--seed', type=int, default=M.SEED)
     return p.parse_args()
 
@@ -91,6 +94,8 @@ def main():
     args = parse()
     M.seed_all(args.seed)
     out = M.EXP / args.name
+    if (out / 'best.pt').exists() and not (args.overwrite or args.bench):
+        raise SystemExit(f'{out}/best.pt exists: use a new --name or --overwrite')
     out.mkdir(parents=True, exist_ok=True)
     log_file = open(out / 'train.log', 'a')
 

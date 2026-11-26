@@ -1,6 +1,10 @@
 """Write a Kaggle file from the first-stage dense retriever alone (exact search over the catalog).
 
 `--known all` removes the 20,000 products that are already linked to training instances.
+
+WARNING (checked 2026-11-26): the premise that test products are disjoint from training products is FALSE.
+Among confident test predictions about half are training products, so removing training products
+would delete the correct answer for roughly half of the test queries. Diagnostic use only.
 """
 import argparse
 

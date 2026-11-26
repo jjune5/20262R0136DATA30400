@@ -11,6 +11,11 @@ Two rules follow from the fact that every review group belongs to a distinct pro
 
 Selection protocol: dev and validation queries are processed together with the test queries as if all
 of them were unlabelled; their labels are only used to compute the metrics.
+
+WARNING (checked 2026-11-26): the premise that test products are disjoint from training products is FALSE.
+Among confident test predictions about half are training products, so removing training products
+would delete the correct answer for roughly half of the test queries. Diagnostic use only.
+Do not use `--final` or `--assign` for a submission.
 """
 import argparse
 import json

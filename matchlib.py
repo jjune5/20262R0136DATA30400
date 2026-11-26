@@ -143,10 +143,12 @@ def spread_caps(lengths, budget):
     return caps
 
 
-def pack_query(reviews, qi, budget, sep_id):
-    """Content tokens of one instance: r1 [SEP] r2 [SEP] ... r5, at most `budget` tokens."""
-    parts = [reviews[5 * qi + j] for j in range(5)]
-    caps = spread_caps([len(p) for p in parts], budget - 4)
+def pack_query(reviews, qi, budget, sep_id, keep=(0, 1, 2, 3, 4)):
+    """Content tokens of one instance: r1 [SEP] r2 [SEP] ... r5, at most `budget` tokens.
+
+    `keep` selects a subset of the five reviews (used by the split-review probe)."""
+    parts = [reviews[5 * qi + j] for j in keep]
+    caps = spread_caps([len(p) for p in parts], budget - (len(parts) - 1))
     out = []
     for j, (part, cap) in enumerate(zip(parts, caps)):
         if j:

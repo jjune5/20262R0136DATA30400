@@ -87,6 +87,14 @@ class KaggleMCP:
             return {'text': text}
 
 
+def field(item, *names):
+    """Kaggle answers use snake_case in some tools and camelCase in others."""
+    for name in names:
+        if item.get(name) not in (None, ''):
+            return item[name]
+    return None
+
+
 def check_csv(path):
     with open(path, newline='', encoding='utf-8') as file:
         reader = csv.reader(file)
@@ -129,7 +137,7 @@ def main():
         listing = client.call('search_competition_submissions',
                               {'competitionName': COMPETITION, 'sortBy': 'Date', 'group': 'All', 'pageSize': 50})
         for item in (listing.get('submissions') or listing.get('results') or []):
-            print({k: item.get(k) for k in ('ref', 'date', 'description', 'status', 'publicScore', 'fileName')})
+            print({k: item.get(k) for k in ('ref', 'date', 'description', 'status', 'public_score', 'file_name')})
         return
 
     path = Path(args.csv)
@@ -147,7 +155,7 @@ def main():
         start = client.call('start_competition_submission_upload',
                             {'competitionName': COMPETITION, 'contentLength': len(payload),
                              'lastModifiedEpochSeconds': int(path.stat().st_mtime), 'fileName': FILENAME})
-        upload_url, blob = start.get('createUrl'), start.get('token')
+        upload_url, blob = field(start, 'createUrl', 'create_url'), field(start, 'token')
         assert upload_url and blob, f'unexpected upload response keys: {sorted(start)}'
         put = urllib.request.Request(upload_url, data=payload, method='PUT',
                                      headers={'Content-Type': 'application/octet-stream'})
@@ -168,16 +176,16 @@ def main():
         item = find_submission(client, tag)
         if item:
             status = str(item.get('status', '')).upper().split('.')[-1]
-            score = item.get('publicScore')
+            score = field(item, 'public_score', 'publicScore')
             if status == 'COMPLETE' and score not in (None, ''):
                 record.update(status='COMPLETE', public_score=score, ref=item.get('ref'), date=str(item.get('date')))
                 receipt.write_text(json.dumps(record, indent=2))
                 print(f'PUBLIC SCORE {score} | {args.message} | {tag}')
                 return
             if status in {'ERROR', 'FAILED', 'CANCELLED', 'CANCELED'}:
-                record.update(status=status, error=item.get('errorDescription'))
+                record.update(status=status, error=field(item, 'error_description', 'errorDescription'))
                 receipt.write_text(json.dumps(record, indent=2))
-                sys.exit(f'Kaggle scoring status {status}: {item.get("errorDescription")}')
+                sys.exit(f'Kaggle scoring status {status}: {record.get("error")}')
         if time.monotonic() >= deadline:
             sys.exit('score not available yet; run again with the same file to read it')
         time.sleep(10)

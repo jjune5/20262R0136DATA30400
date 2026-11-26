@@ -11,7 +11,11 @@ both scores are standardised inside the union (z-score per query) and combined a
    lowered by the (log) total demand of all unlabelled queries for j ("dual softmax"), so a product
    that many queries want is ranked high only for the queries that want it most.
 During model selection only the fit split counts as "known" (dev and validation queries are processed
-exactly like test queries); for the final submission (`--known all`) all 20,000 training products are.
+exactly like test queries); `--known all` treats all 20,000 training products as known.
+
+WARNING (checked 2026-11-26): the premise that test products are disjoint from training products is FALSE.
+Among confident test predictions about half are training products, so removing training products
+would delete the correct answer for roughly half of the test queries. Diagnostic use only.
 """
 import argparse
 import json

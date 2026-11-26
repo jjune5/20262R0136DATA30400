@@ -8,12 +8,12 @@ import argparse
 import json
 import time
 
+import matchlib as M  # first: sets HF_HOME before transformers is imported
+
 import numpy as np
 import torch
 from torch.nn import functional as F
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
-
-import matchlib as M
 
 
 def parse():
@@ -76,9 +76,16 @@ def main():
     with np.load(args.cands) as z:
         cands = z['ranks'].astype(np.int64)
     assert cands.shape[0] == n_queries, cands.shape
+    width = cands.shape[1]
+    names = [s for s in args.score_sets.split(',') if s]
+    assert not set(names) - set(sets), f'unknown --score-sets {set(names) - set(sets)}'
+    assert args.score_depth <= width, f'--score-depth {args.score_depth} > candidate width {width}'
+    assert args.score_only or (args.eval_depth <= width and args.train_depth <= width and args.group <= args.train_depth)
 
     model = AutoModelForSequenceClassification.from_pretrained(args.model, num_labels=1).cuda()
     use_types = getattr(model.config, 'type_vocab_size', 0) >= 2
+    # BERT-style classifiers (pooler -> dropout -> linear): run only the encoder in mixed precision
+    split_head = all(hasattr(model, a) for a in ('classifier', 'dropout')) and getattr(model.base_model, 'pooler', None) is not None
     if args.grad_ckpt:
         model.gradient_checkpointing_enable()
     if args.init:
@@ -91,8 +98,12 @@ def main():
 
     def forward(seqs, types):
         ids, mask, tt = M.pad_batch(seqs, pad_id, 'cuda', type_ids=types)
+        kwargs = {'token_type_ids': tt} if use_types else {}
+        if split_head:
+            with torch.autocast('cuda', dtype=torch.bfloat16):
+                pooled = model.base_model(input_ids=ids, attention_mask=mask, **kwargs).pooler_output
+            return model.classifier(model.dropout(pooled.float())).view(-1)
         with torch.autocast('cuda', dtype=torch.bfloat16):
-            kwargs = {'token_type_ids': tt} if use_types else {}
             return model(input_ids=ids, attention_mask=mask, **kwargs).logits.float().view(-1)
 
     @torch.no_grad()

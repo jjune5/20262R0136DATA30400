@@ -41,10 +41,7 @@ def main():
     assert chosen is not None, 'no threshold reaches the requested precision'
     is_test = ~labelled
     keep = is_test & (conf >= chosen)
-    # a training product can never be the product of a test query
-    known = np.zeros(len(catalog), dtype=bool)
-    known[gold] = True
-    keep &= ~known[top1]
+    # Training products are NOT excluded: about half of the test queries target a training product.
     # one product per query: if two test queries claim the same product keep the more confident one
     order = np.argsort(-conf[keep], kind='stable')
     q, d = rows[keep][order], top1[keep][order]
