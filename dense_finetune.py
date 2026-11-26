@@ -40,6 +40,9 @@ def parse():
     p.add_argument('--pseudo', default=None, help='.npz with query (global row) and item (product row) pseudo-labels')
     p.add_argument('--bench', type=int, default=0, help='run N steps, report speed and memory, exit')
     p.add_argument('--no-export', action='store_true')
+    p.add_argument('--export-last', action='store_true',
+                   help='export the last epoch instead of the best dev epoch (needed with --train-on all, '
+                        'where dev is part of the training data and cannot select a checkpoint)')
     p.add_argument('--overwrite', action='store_true', help='allow reusing a --name that already has checkpoints')
     p.add_argument('--select', default='dev', choices=['dev', 'dev_excl'],
                    help='checkpoint selection: dev Recall@10 over the full catalog (default). dev_excl removes training '
@@ -274,7 +277,7 @@ def main():
         return
 
     # ----- export vectors and candidates of the selected checkpoint for every query
-    state = torch.load(out / 'best.pt', map_location='cuda', weights_only=True)
+    state = torch.load(out / ('last.pt' if args.export_last and args.epochs else 'best.pt'), map_location='cuda', weights_only=True)
     enc_q.load_state_dict(state['q'])
     if args.separate:
         enc_d.load_state_dict(state['d'])

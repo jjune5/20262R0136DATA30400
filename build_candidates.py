@@ -55,6 +55,10 @@ def main():
     p.add_argument('--known', default='none', choices=['none', 'fit', 'all'])
     p.add_argument('--dual-lam', type=float, default=1.0, help='strength of the competition term (0 disables it)')
     p.add_argument('--dual-temp', type=float, default=0.05)
+    p.add_argument('--twin', type=float, default=0.0,
+                   help='weight of the twin signal: similarity between the query and the review sets of labelled '
+                        'training instances raises the score of the products of the nearest ones')
+    p.add_argument('--twin-k', type=int, default=11, help='only the k-1 nearest training review sets count')
     p.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     args = p.parse_args()
 
@@ -89,11 +93,25 @@ def main():
         for chunk in torch.from_numpy(unlabelled).to(dev_).split(1024):
             demand = torch.logaddexp(demand, torch.logsumexp(queries[chunk] @ docs.T / args.dual_temp, dim=0))
 
+    gold_t = torch.from_numpy(gold).to(dev_)
+
+    def twin_bonus(rows):
+        """[len(rows), n_items]: bonus for the products of the training instances whose reviews resemble the query."""
+        sim = queries[rows] @ queries[:n_train].T
+        labelled = rows < n_train
+        sim[labelled.nonzero().squeeze(1), rows[labelled]] = -1.0   # an instance is not its own twin
+        threshold = sim.topk(args.twin_k).values[:, -1:]
+        bonus = torch.zeros(len(rows), n_items, device=dev_)
+        bonus.index_add_(1, gold_t, args.twin * (sim - threshold).clamp_min(0))
+        return bonus
+
     # ----- dense top-A over the pool that is valid for each query
     dense_ranks = np.empty((n_queries, args.dense_top), dtype=np.int64)
     for start in range(0, n_queries, 1024):
         rows = torch.arange(start, min(start + 1024, n_queries), device=dev_)
         scores = queries[rows] @ docs.T
+        if args.twin:
+            scores += twin_bonus(rows)
         scores[is_unl[rows]] -= kappa * demand[None, :]
         if len(known):
             keep = scores[rows - start, own[rows].clamp_min(0)].clone()
@@ -123,6 +141,9 @@ def main():
     for start in range(0, n_queries, 512):
         block = slice(start, start + 512)
         dense[block] = torch.einsum('qd,qcd->qc', queries[block], docs[union_t[block]])
+        if args.twin:
+            rows = torch.arange(start, min(start + 512, n_queries), device=dev_)
+            dense[block] += twin_bonus(rows).gather(1, union_t[block])
     dense[is_unl] -= kappa * demand[union_t[is_unl]]
     dense = dense.cpu().numpy()
     bm25 = np.asarray(score_candidates(union), dtype=np.float32)
