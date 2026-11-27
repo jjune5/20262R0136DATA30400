@@ -14,7 +14,10 @@ import matchlib as M
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--fuse', required=True, help='fuse.py run with final.npz (dev, val and test rows)')
+    src = p.add_mutually_exclusive_group(required=True)
+    src.add_argument('--fuse', help='fuse.py run with final.npz (dev, val and test rows)')
+    src.add_argument('--cands', help='build_candidates.py run (cands.npz): confidence = fused score margin top1 - top2; '
+                                     'precision is estimated on dev + val only (the teacher was trained on fit)')
     p.add_argument('--name', required=True)
     p.add_argument('--precision', type=float, default=0.95, help='target precision estimated on dev+val')
     p.add_argument('--threshold', type=float, default=None, help='fixed confidence threshold instead of --precision')
@@ -23,13 +26,25 @@ def main():
     catalog, train, test = M.load_data()
     n_train = len(train)
     gold = M.gold_rows(catalog, train)
-    with np.load(M.EXP / args.fuse / 'final.npz') as z:
-        rows, top1, conf = z['rows'], z['ranks'][:, 0].astype(np.int64), z['prob'][:, 0]
+    if args.fuse:
+        with np.load(M.EXP / args.fuse / 'final.npz') as z:
+            rows, top1, conf = z['rows'], z['ranks'][:, 0].astype(np.int64), z['prob'][:, 0]
+        grid = (0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.85, 0.9, 0.95, 0.98)
+    else:
+        _, dev, val = M.splits(n_train)
+        rows = np.concatenate([dev, val, np.arange(n_train, n_train + len(test))])
+        with np.load(M.EXP / args.cands / 'cands.npz') as z:
+            ranks, fused = z['ranks'][rows], z['fused'][rows].astype(np.float64)
+        order = np.argsort(-fused, axis=1, kind='stable')[:, :2]
+        top2 = np.take_along_axis(fused, order, 1)
+        top1, conf = np.take_along_axis(ranks, order[:, :1], 1)[:, 0].astype(np.int64), top2[:, 0] - top2[:, 1]
+        held = conf[:len(dev) + len(val)]
+        grid = tuple(float(np.round(np.quantile(held, 1 - c), 3)) for c in (0.5, 0.4, 0.3, 0.25, 0.2, 0.15, 0.1, 0.05))
     labelled = rows < n_train
     correct = top1[labelled] == gold[rows[labelled]]
-    report = {'grid': []}
+    report = {'source': args.fuse or args.cands, 'grid': []}
     chosen = args.threshold
-    for theta in (0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.85, 0.9, 0.95, 0.98):
+    for theta in grid:
         keep = conf[labelled] >= theta
         precision = float(correct[keep].mean()) if keep.any() else 1.0
         entry = {'threshold': theta, 'held_out_coverage': float(keep.mean()), 'held_out_precision': precision,
@@ -47,6 +62,7 @@ def main():
     q, d = rows[keep][order], top1[keep][order]
     _, first = np.unique(d, return_index=True)
     first.sort()
+    report['dropped_duplicate_products'] = int(len(q) - len(first))
     q, d = q[first], d[first]
     out = M.EXP / args.name
     out.mkdir(parents=True, exist_ok=True)

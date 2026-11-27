@@ -111,7 +111,9 @@ def main():
         return M.recall_table(rank_by(values[idx], cands[idx]), gold[idx], ks=(1, 5, 10, 20, 50))
 
     report = {'args': vars(args), 'depth': depth}
-    if args.final:
+    if args.final or args.weights:
+        # reuse weights tuned on dev in an earlier run (needed when dev/val were training data for this first stage)
+        assert args.weights, '--final needs --weights'
         prior = json.loads((M.EXP / args.weights / 'report.json').read_text())
         beta, gamma = prior['beta'], prior['gamma']
         tau, lam, iters = prior.get('tau'), prior.get('lam'), prior.get('iters')
