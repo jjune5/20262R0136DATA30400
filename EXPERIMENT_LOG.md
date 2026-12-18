@@ -1,6 +1,8 @@
 # Experiment log (multi-stage pipeline)
 
 Durable notes for the DATA304 final project. Scores are Recall@10 unless stated.
+Entries are chronological. Scripts named in older entries (`dense_finetune.py`, `build_candidates.py`, `rerank.py`,
+`fuse.py`, ...) were removed when the repository was reduced to the final pipeline; they are in the git history.
 Splits are the ones from the earlier single-model experiments: fit 17,000 / dev 1,000 / validation 2,000
 (`matchlib.splits`). Model and hyper-parameter choices are made on dev; validation is the confirmation.
 
@@ -341,3 +343,56 @@ title adds no information, and the known reviews of labelled products are alread
 - `naver/trecdl22-crossencoder-debertav3`: out of memory at 4 x 12 sequences of up to 756 tokens on an 80 GB
   GPU; not pursued.
 
+### Reranker (cross-encoder), round 1
+
+`ce1_dev` / `ce1_all`: ModernBERT-large warm-started from the GooAQ reranker, input = query reviews [SEP]
+product text [SEP] known reviews of the candidate (with review months), list-wise loss over 1 gold + 11
+first-stage negatives, 2 epochs, 352 / 176 / 224 tokens. Per-epoch check of `ce1_dev` (depth 20, reranker
+score alone): epoch 1 dev5 0.778 / seen3 0.799 / dev3 0.674, epoch 2 0.780 / 0.819 / 0.674.
+
+Held-out sets, top-50 candidates of the first stage `fs1` reranked (R@10):
+
+| Set | first stage | reranker alone | reranker + first-stage features |
+|---|---:|---:|---:|
+| dev5 (unseen product, 5 reviews) | 0.7330 | 0.7970 | 0.8130 |
+| val5 | 0.7230 | 0.7950 | 0.8165 |
+| seen3 (seen product, 3 reviews) | 0.8025 | 0.8395 | 0.8355 |
+| dev3 (unseen product, 3 reviews) | 0.6160 | 0.7140 | 0.7290 |
+| val3 | 0.6230 | 0.7185 | 0.7315 |
+| confirm mix (0.45 seen3 confirm half + 0.55 val3) | 0.7036 | 0.7723 | 0.7754 |
+
+Fusion weights tuned on the tune half of seen3 and dev3: beta 3 (dense), gamma 1 (BM25), delta 0.25 (twin
+bonus); the five best grid points are within 0.001 of each other, so the weights are not well determined.
+Reranking depth (confirm mix, weights re-tuned per depth): 20 -> 0.7592, 30 -> 0.7732, 50 -> 0.7754. Deeper
+lists help unseen-product queries (val3 0.694 / 0.7055 / 0.7315) and cost seen-product queries at depth 50
+(seen3 confirm half 0.839 / 0.856 / 0.829).
+
+Kaggle public scores of the reranked submissions (first stage `fs1y_all` 0.85507, top-50 reranked):
+
+| Submission | Setting | Kaggle public |
+|---|---|---:|
+| `ff1_allx` | reranker `ce1_all`, held-out fusion weights (beta 3, gamma 1, delta 0.25), category prior, one-to-one term (T 2, lambda 1) | 0.90170 |
+| `ff1_allr` | same, test-only terms multiplied by 6.528 (ratio of the score spreads of the two stages) | 0.89525 |
+| `ff1_ensx` | mean of the rerankers `ce1_all` and `ce1_dev`, otherwise as `ff1_allx` | **0.90210** |
+
+The second reranker adds 0.0004, which is inside the noise; it is kept because averaging two models is the
+safer choice for the private leaderboard and `ce1_dev` has to be trained anyway (it tunes the fusion weights).
+Longer query input (`ce1b_dev`, 640 instead of 352 tokens, top-30, reranker alone): dev5 0.791, seen3 0.8485,
+dev3 0.706 against 0.797 / 0.8395 / 0.714 for `ce1_dev` at depth 50: no clear gain, not used.
+
+The user's target (public score above 0.88) is reached, so no further model is trained (no self-training round).
+
+### Repository clean-up and equivalence checks (2026-12-18)
+
+The repository now holds only the final pipeline: `sparse_retrieval.py`, `biencoder.py`, `first_stage.py`,
+`crossenc.py`, `final_fuse.py`, `matchlib.py`, `run_all.sh`. Options that the final system does not use
+(pseudo-labels, curriculum, category-mix sampling, alternative backbones) were removed; defaults are the final
+settings (`intfloat/e5-large`, GooAQ ModernBERT-large reranker, learning rate 2e-5, depth 50).
+Checks of the cleaned scripts against the artifacts of the development runs:
+
+- `first_stage.py`: candidate files and Kaggle file byte-identical to `fs1y_all` (protocol all); tuned weights,
+  grids and candidate files identical to `fs1` / `fs1v2` (protocol dev).
+- `crossenc.py --score`: same candidates, mean absolute score difference 0.0013 (batch composition differs),
+  identical top-10 sets on 100 test queries; a short training run starts at the same loss level.
+- `final_fuse.py`: same weights (3, 1, 0.25) and held-out numbers as `ff1`; Kaggle files byte-identical to
+  `ff1_allx` (0.90170) and `ff1_ensx` (0.90210).
