@@ -1,16 +1,19 @@
-"""Stage 1 (large models): bi-encoder for "review set -> product" and "review set -> review set".
+"""Dense retriever: one bi-encoder for "review set -> product" and "review set -> review set".
 
 Losses
-  L_sup   listwise softmax cross-entropy (Lecture 10) over the gold product, the gold products of the
-          other queries in the batch and hard negatives mined with the current model (refreshed every epoch).
-  L_view  self-supervised consistency between two disjoint review subsets ("views") of the SAME instance.
-          It needs no label, so the reviews of the test queries are used as well. It makes two review
-          sets of one product close to each other, which is what the seen-product ("twin") channel needs.
-  pseudo  confident pseudo-labelled test queries are added to L_sup (self-training); their query is a
-          random review subset (strong perturbation) while the pseudo-label came from all five reviews.
+  L_sup   list-wise softmax cross-entropy over the gold product, the gold products of the other queries in
+          the batch (in-batch negatives) and hard negatives mined with the current model after every epoch.
+  L_view  consistency term between two disjoint review subsets ("views") of the same instance. It needs no
+          label, so the reviews of the test queries are used as well. It makes two review sets of one
+          product close to each other, which is what the review-to-review ("twin") channel of
+          first_stage.py needs.
 
-Protocols (matchlib.Protocol): `dev` holds out dev / validation and the divided seen-product queries;
-`all` trains on every labelled instance (final model).
+Protocols (matchlib.Protocol): `dev` holds out the dev / validation instances and the divided
+seen-product queries and keeps the epoch with the best dev Recall@10; `all` trains on every labelled
+instance and keeps the last epoch (final model).
+
+Output (outputs/exp/<name>/): unit vectors of all products (docs.npy), of all review sets (queries.npy) and
+of the review sets as they may be stored on the product side (store.npy), plus a dense-only Kaggle file.
 
 Nothing here prints or logs review text; only ids, counts and scores.
 """
@@ -25,17 +28,15 @@ import torch
 from torch.nn import functional as F
 from transformers import AutoModel, AutoTokenizer
 
+QUERY_PREFIX, PRODUCT_PREFIX = 'query: ', 'passage: '   # input prefixes the E5 models were trained with
+
 
 def parse():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--name', required=True)
-    p.add_argument('--model', default='intfloat/e5-large-v2')
-    p.add_argument('--pool', default='mean', choices=['mean', 'cls'])
-    p.add_argument('--qprefix', default='query: ')
-    p.add_argument('--dprefix', default='passage: ')
+    p.add_argument('--model', default='intfloat/e5-large')
     p.add_argument('--protocol', default='dev', choices=['dev', 'all'])
-    p.add_argument('--init', default=None, help='checkpoint (.pt) to continue from')
-    p.add_argument('--epochs', type=int, default=4)
+    p.add_argument('--epochs', type=int, default=4, help='0 = export the vectors of the pretrained model')
     p.add_argument('--batch', type=int, default=48)
     p.add_argument('--hard', type=int, default=7, help='hard negatives per query')
     p.add_argument('--qlen', type=int, default=512)
@@ -44,42 +45,28 @@ def parse():
     p.add_argument('--temp', type=float, default=0.02)
     p.add_argument('--warmup', type=float, default=0.1)
     p.add_argument('--neg-depth', type=int, default=50, help='hard negatives are sampled from the top-N of the pool')
-    p.add_argument('--no-refresh', action='store_true', help='keep the BM25 pool instead of re-mining every epoch')
     p.add_argument('--rev-drop', type=float, default=0.3,
                    help='probability that a labelled query is replaced by a random subset of its reviews')
-    p.add_argument('--view-weight', type=float, default=0.0, help='weight of L_view (0 disables it)')
+    p.add_argument('--view-weight', type=float, default=0.5, help='weight of L_view (0 disables it)')
     p.add_argument('--view-batch', type=int, default=48)
     p.add_argument('--view-temp', type=float, default=0.02)
     p.add_argument('--view-len', type=int, default=320, help='token budget of one view')
-    p.add_argument('--pseudo', default=None, help='.npz with query (global rows) and item (product rows)')
-    p.add_argument('--pseudo-drop', type=float, default=1.0, help='review-subset probability for pseudo-labelled queries')
-    p.add_argument('--mix-temper', type=float, default=0.0, help='> 0: labelled queries are drawn with the importance\n'
-                   'weights of the test category mix, raised to this power (matchlib.test_mix_weights)')
-    p.add_argument('--grad-ckpt', action='store_true')
-    p.add_argument('--bench', type=int, default=0, help='run N steps, report speed and memory, exit')
-    p.add_argument('--select', default='dev', choices=['dev', 'last'])
-    p.add_argument('--overwrite', action='store_true')
+    p.add_argument('--grad-ckpt', action='store_true', help='gradient checkpointing (less memory, same result)')
     p.add_argument('--seed', type=int, default=M.SEED)
-    args = p.parse_args()
-    if args.protocol == 'all':   # dev / val are training data: nothing to select on
-        args.select = 'last'
-    return args
+    return p.parse_args()
 
 
 class Encoder(torch.nn.Module):
-    def __init__(self, name, pool):
+    """Shared encoder of both towers: mean pooling over the tokens, L2-normalised."""
+
+    def __init__(self, name):
         super().__init__()
-        self.backbone = AutoModel.from_pretrained(name, dtype=torch.float32)   # never the stored float16
-        if hasattr(self.backbone, 'encoder') and hasattr(self.backbone, 'decoder'):  # T5-style: encoder only
-            self.backbone = self.backbone.encoder
-        self.pool = pool
+        self.backbone = AutoModel.from_pretrained(name, dtype=torch.float32)
         self.dim = self.backbone.config.hidden_size
 
     def forward(self, ids, mask):
         with torch.autocast('cuda', dtype=torch.bfloat16):
             hidden = self.backbone(input_ids=ids, attention_mask=mask).last_hidden_state
-        if self.pool == 'cls':
-            return F.normalize(hidden[:, 0].float())
         m = mask.unsqueeze(-1)
         return F.normalize((hidden.float() * m).sum(1) / m.sum(1).clamp_min(1))
 
@@ -99,20 +86,17 @@ def encode(model, seqs, pad_id, batch=256):
 
 @torch.no_grad()
 def search(q, d, k=200):
-    ranks, scores = [], []
+    """Exact search over all rows of d: indices of the k largest cosines per query."""
+    ranks = []
     for start in range(0, len(q), 1024):
-        top = (q[start:start + 1024] @ d.T).topk(k)
-        ranks.append(top.indices.cpu().numpy().astype(np.int32))
-        scores.append(top.values.cpu().numpy().astype(np.float32))
-    return np.concatenate(ranks), np.concatenate(scores)
+        ranks.append((q[start:start + 1024] @ d.T).topk(k).indices.cpu().numpy().astype(np.int32))
+    return np.concatenate(ranks)
 
 
 def main():
     args = parse()
     M.seed_all(args.seed)
     out = M.EXP / args.name
-    if (out / 'last.pt').exists() and not (args.overwrite or args.bench):
-        raise SystemExit(f'{out}/last.pt exists: use a new --name or --overwrite')
     out.mkdir(parents=True, exist_ok=True)
     log_file = open(out / 'train.log', 'a')
 
@@ -135,8 +119,8 @@ def main():
     reviews = M.review_tokens(tok, tag, train, test)
     fields = M.product_tokens(tok, tag, catalog)
     bos, sep_id, eos, pad_id = M.specials(tok)
-    qp = tok(args.qprefix, add_special_tokens=False)['input_ids'] if args.qprefix else []
-    dp = tok(args.dprefix, add_special_tokens=False)['input_ids'] if args.dprefix else []
+    qp = tok(QUERY_PREFIX, add_special_tokens=False)['input_ids']
+    dp = tok(PRODUCT_PREFIX, add_special_tokens=False)['input_ids']
     q_budget = args.qlen - len(bos) - len(qp) - len(eos)
     d_budget = args.dlen - len(bos) - len(dp) - len(eos)
     v_budget = min(args.view_len, args.qlen) - len(bos) - len(qp) - len(eos)
@@ -154,16 +138,6 @@ def main():
     pair_q = P.labelled.copy()
     pair_d = gold[pair_q]
     keep_of = dict(P.allowed)
-    is_pseudo = np.zeros(len(pair_q), dtype=bool)
-    if args.pseudo:
-        with np.load(args.pseudo) as z:
-            pq, pd_ = z['query'].astype(np.int64), z['item'].astype(np.int64)
-        assert not set(pq.tolist()) & set(keep_of), 'pseudo-labels must not refer to labelled instances'
-        for i in pq:
-            keep_of[int(i)] = M.ALL5
-        pair_q, pair_d = np.concatenate([pair_q, pq]), np.concatenate([pair_d, pd_])
-        is_pseudo = np.concatenate([is_pseudo, np.ones(len(pq), dtype=bool)])
-        say('pseudo-labelled pairs', len(pq))
     say('training pairs', len(pair_q), '| protocol', args.protocol)
     train_len = np.asarray([len(qseq(i, keep_of[int(i)])) for i in pair_q])
 
@@ -184,15 +158,9 @@ def main():
         for i in P.seen_rows:
             pool[int(i)] = rng.choice(n_items, args.neg_depth, replace=False)
 
-    model = Encoder(args.model, args.pool).cuda()
+    model = Encoder(args.model).cuda()
     if args.grad_ckpt:
         model.backbone.gradient_checkpointing_enable()
-    if args.init:
-        state = torch.load(args.init, map_location='cuda', weights_only=True)
-        trained_on = state.get('args', {}).get('protocol', 'dev')
-        assert args.protocol == 'all' or trained_on == 'dev', f'{args.init} was trained on every label (protocol all)'
-        model.load_state_dict(state['model'])
-        say('initialised from', args.init)
     decay = [p for n, p in model.named_parameters() if p.ndim > 1]
     no_decay = [p for n, p in model.named_parameters() if p.ndim <= 1]
     opt = torch.optim.AdamW([{'params': decay, 'weight_decay': 0.01},
@@ -203,44 +171,33 @@ def main():
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt, lambda s: min((s + 1) / warm, max(0.0, (total - s) / max(1, total - warm))))
 
-    def store_seqs():
-        """Review set of every training instance as it may be stored on the product side."""
-        return [qseq(i, keep_of.get(i, M.ALL5)) for i in range(n_train)]
-
     def evaluate(label):
+        """Recall of dense retrieval on the held-out sets (protocol dev only)."""
         d = encode(model, D, pad_id)
         report = {}
         for name, rows in (('dev', dev), ('val', val)):
-            ranks, _ = search(encode(model, [Qfull[i] for i in rows], pad_id, batch=128), d)
+            ranks = search(encode(model, [Qfull[i] for i in rows], pad_id, batch=128), d)
             report[name] = M.recall_table(ranks, gold[rows])
-        if args.protocol == 'dev':
-            sq = encode(model, [qseq(i, k) for i, k in zip(P.seen_rows, P.seen_query)], pad_id, batch=128)
-            report['seen'] = M.recall_table(search(sq, d)[0], gold[P.seen_rows], ks=(1, 10, 100))
-            # twin probe: does the held-out 3-review query find the 2-review store part of its own product?
-            st = encode(model, [qseq(i, keep_of[int(i)]) for i in P.labelled], pad_id, batch=128)
-            own = np.searchsorted(P.labelled, P.seen_rows)
-            report['twin'] = M.recall_table(search(sq, st, k=100)[0], own, ks=(1, 10, 100))
-            d3 = encode(model, [qseq(i, k) for i, k in zip(dev, P.dev3)], pad_id, batch=128)
-            report['dev3'] = M.recall_table(search(d3, d)[0], gold[dev], ks=(1, 10, 100))
+        sq = encode(model, [qseq(i, k) for i, k in zip(P.seen_rows, P.seen_query)], pad_id, batch=128)
+        report['seen'] = M.recall_table(search(sq, d), gold[P.seen_rows], ks=(1, 10, 100))
+        # twin probe: does the held-out 3-review query find the 2-review store part of its own product?
+        st = encode(model, [qseq(i, keep_of[int(i)]) for i in P.labelled], pad_id, batch=128)
+        own = np.searchsorted(P.labelled, P.seen_rows)
+        report['twin'] = M.recall_table(search(sq, st, k=100), own, ks=(1, 10, 100))
+        d3 = encode(model, [qseq(i, k) for i, k in zip(dev, P.dev3)], pad_id, batch=128)
+        report['dev3'] = M.recall_table(search(d3, d), gold[dev], ks=(1, 10, 100))
         say(label, '|', ' | '.join(f'{k} {M.fmt(v)}' for k, v in report.items()))
         return report
 
     def refresh_pool():
         d = encode(model, D, pad_id)
         q = encode(model, [qseq(i, keep_of[int(i)]) for i in pair_q], pad_id, batch=128)
-        ranks, _ = search(q, d, k=args.neg_depth + 1)
-        for i, r in zip(pair_q, ranks):
+        for i, r in zip(pair_q, search(q, d, k=args.neg_depth + 1)):
             pool[int(i)] = r.astype(np.int64)
 
-    draw = None
-    if args.mix_temper > 0:
-        mix = M.test_mix_weights(train, args.mix_temper)
-        w = np.where(pair_q < n_train, mix[np.minimum(pair_q, n_train - 1)], 1.0)       # pseudo-labelled test queries: 1
-        draw = w / w.sum()
-        say(f'category-mix sampling: effective sample size {1.0 / (draw ** 2).sum():.0f} of {len(pair_q)}')
-
     def batches():
-        order = rng.permutation(len(pair_q)) if draw is None else rng.choice(len(pair_q), len(pair_q), p=draw)
+        """Random batches of queries of similar length (less padding)."""
+        order = rng.permutation(len(pair_q))
         chunk = args.batch * 50
         groups = []
         for start in range(0, len(order), chunk):
@@ -256,9 +213,9 @@ def main():
     def sup_loss(rows):
         qi, pos = pair_q[rows], pair_d[rows]
         seqs = []
-        for r, i in zip(rows, qi):
+        for i in qi:
             keep = keep_of[int(i)]
-            if len(keep) > 2 and rng.random() < (args.pseudo_drop if is_pseudo[r] else args.rev_drop):
+            if len(keep) > 2 and rng.random() < args.rev_drop:
                 keep = subset(keep)
             seqs.append(qseq(i, keep))
         docs = [pos]
@@ -296,8 +253,9 @@ def main():
         return 0.5 * (F.cross_entropy(logits, target) + F.cross_entropy(logits.T, target))
 
     say(f'steps/epoch {steps_per_epoch} total {total} | GPU {torch.cuda.get_device_name()}')
+    select = args.protocol == 'dev'        # held-out data exists only under protocol dev
     history, best, best_epoch, done = [], -1.0, 0, 0
-    if not args.bench and not args.init:
+    if select:
         history.append({'epoch': 0, **evaluate('epoch 0')})
     started = time.time()
     params = list(model.parameters())
@@ -320,35 +278,33 @@ def main():
             if i % 50 == 0:
                 say(f'epoch {epoch} step {i}/{steps_per_epoch} sup {run_sup / i:.4f} view {run_view / i:.4f} '
                     f'{(time.time() - started) / done:.2f}s/step mem {torch.cuda.max_memory_allocated() / 2**30:.1f}GB')
-            if args.bench and done >= args.bench:
-                say(f'BENCH {(time.time() - started) / done:.3f}s/step peak {torch.cuda.max_memory_allocated() / 2**30:.2f}GB')
-                return
-        report = evaluate(f'epoch {epoch} sup {run_sup / max(1, i):.4f} view {run_view / max(1, i):.4f}')
-        history.append({'epoch': epoch, 'sup': run_sup / max(1, i), 'view': run_view / max(1, i), **report})
+        entry = {'epoch': epoch, 'sup': run_sup / max(1, i), 'view': run_view / max(1, i)}
         state = {'model': model.state_dict(), 'epoch': epoch, 'args': vars(args)}
         torch.save(state, out / 'last.pt')
-        if args.protocol == 'all':     # no held-out data to select on: keep every epoch, choose with the dev-protocol run
-            torch.save(state, out / f'epoch{epoch}.pt')
-        if report['dev']['R@10'] > best:
-            best, best_epoch = report['dev']['R@10'], epoch
-            if args.select == 'dev':
+        if select:
+            entry.update(evaluate(f'epoch {epoch} sup {entry["sup"]:.4f} view {entry["view"]:.4f}'))
+            if entry['dev']['R@10'] > best:
+                best, best_epoch = entry['dev']['R@10'], epoch
                 torch.save(state, out / 'best.pt')
+        else:
+            say(f'epoch {epoch} sup {entry["sup"]:.4f} view {entry["view"]:.4f}')
+        history.append(entry)
         (out / 'history.json').write_text(json.dumps(history, indent=1))
-        if epoch < args.epochs and not args.no_refresh:
+        if epoch < args.epochs:
             refresh_pool()
     if args.epochs:
-        say(f'best dev R@10 {best:.4f} at epoch {best_epoch}; training time {(time.time() - started) / 60:.1f} min')
-        chosen = out / ('best.pt' if args.select == 'dev' else 'last.pt')
-        model.load_state_dict(torch.load(chosen, map_location='cuda', weights_only=True)['model'])
-    else:
-        torch.save({'model': model.state_dict(), 'epoch': 0, 'args': vars(args)}, out / 'last.pt')
+        say(f'training time {(time.time() - started) / 60:.1f} min'
+            + (f'; best dev R@10 {best:.4f} at epoch {best_epoch}' if select else ''))
+        if select:
+            model.load_state_dict(torch.load(out / 'best.pt', map_location='cuda', weights_only=True)['model'])
 
     # ----- export unit vectors (float16) of the selected checkpoint
     d = encode(model, D, pad_id)
     q = encode(model, Qfull, pad_id, batch=128)
     np.save(out / 'docs.npy', d.half().cpu().numpy())
     np.save(out / 'queries.npy', q.half().cpu().numpy())
-    np.save(out / 'store.npy', encode(model, store_seqs(), pad_id, batch=128).half().cpu().numpy())
+    store = [qseq(i, keep_of.get(i, M.ALL5)) for i in range(n_train)]   # review sets as stored on the product side
+    np.save(out / 'store.npy', encode(model, store, pad_id, batch=128).half().cpu().numpy())
     if args.protocol == 'dev':
         np.save(out / 'seenq.npy', encode(model, [qseq(i, k) for i, k in zip(P.seen_rows, P.seen_query)], pad_id,
                                           batch=128).half().cpu().numpy())
@@ -356,11 +312,14 @@ def main():
         keep3 = np.concatenate([P.dev3, P.val3])
         np.save(out / 'held3.npy', encode(model, [qseq(i, k) for i, k in zip(held, keep3)], pad_id,
                                           batch=128).half().cpu().numpy())
-    ranks, _ = search(q, d)
-    final = {'best_epoch': best_epoch, 'select': args.select,
-             'dev': M.recall_table(ranks[dev], gold[dev]), 'val': M.recall_table(ranks[val], gold[val])}
+    ranks = search(q, d)
+    final = {'protocol': args.protocol, 'epoch': best_epoch if select else args.epochs}
+    if select:
+        final.update(dev=M.recall_table(ranks[dev], gold[dev]), val=M.recall_table(ranks[val], gold[val]))
     (out / 'metrics.json').write_text(json.dumps(final, indent=1))
-    say('EXPORTED', json.dumps(final))
+    path = M.write_submission(out / f'{M.STUDENT_ID}_final.csv', test, ranks[n_train:, :10],
+                              [c['item_id'] for c in catalog])
+    say('EXPORTED', json.dumps(final), '| dense-only Kaggle file:', path)
 
 
 if __name__ == '__main__':

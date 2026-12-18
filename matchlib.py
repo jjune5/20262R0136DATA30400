@@ -14,7 +14,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent
 EXP = ROOT / 'outputs' / 'exp'
 CACHE = EXP / 'cache'
-# Keep downloaded checkpoints inside the (git-ignored) outputs folder so they survive a notebook stop.
+# Downloaded checkpoints are kept inside the (git-ignored) outputs folder.
 os.environ.setdefault('HF_HOME', str(ROOT / 'outputs' / 'hf_cache'))
 os.environ.setdefault('TOKENIZERS_PARALLELISM', 'false')
 os.environ.setdefault('HF_HUB_DISABLE_TELEMETRY', '1')
@@ -22,8 +22,6 @@ os.environ.setdefault('HF_HUB_DISABLE_XET', '1')
 
 SEED = 42
 STUDENT_ID = '2023250160'
-CONTRIEVER = 'facebook/contriever-msmarco'
-CONTRIEVER_REVISION = 'abe8c1493371369031bcb1e02acb754cf4e162fa'
 PRODUCT_FIELDS = ('title', 'store', 'features', 'description')
 FIELD_CAPS = {'title': 128, 'store': 24, 'features': 400, 'description': 400}
 REVIEW_CAP = 512
@@ -54,7 +52,7 @@ def load_data():
 
 
 def splits(n):
-    """Same fit / dev / validation split as the earlier single-model experiments (17,000 / 1,000 / 2,000)."""
+    """Fixed fit / dev / validation split of the training instances (17,000 / 1,000 / 2,000)."""
     validation = random.Random(SEED).sample(range(n), 2000)
     remaining = sorted(set(range(n)) - set(validation))
     dev = random.Random(43).sample(remaining, 1000)
@@ -120,9 +118,6 @@ class Protocol:
                 allowed[i] = ALL5
         self.allowed = allowed                                  # labelled instance -> usable review positions
         self.labelled = np.asarray(sorted(allowed), dtype=np.int64)
-
-    def store_keep(self, i):
-        return self.allowed[int(i)]
 
 
 # ---------------------------------------------------------------------------
@@ -204,7 +199,7 @@ def spread_caps(lengths, budget):
 def pack_query(reviews, qi, budget, sep_id, keep=(0, 1, 2, 3, 4)):
     """Content tokens of one instance: r1 [SEP] r2 [SEP] ... r5, at most `budget` tokens.
 
-    `keep` selects a subset of the five reviews (used by the split-review probe)."""
+    `keep` selects a subset of the five reviews."""
     parts = [reviews[5 * qi + j] for j in keep]
     caps = spread_caps([len(p) for p in parts], budget - (len(parts) - 1))
     out = []
@@ -231,7 +226,7 @@ def pack_product(fields, pi, budget, sep_id, title_cap=96, store_cap=16):
 
 
 def specials(tok):
-    """(bos ids, separator id, eos ids, pad id) for BERT-, RoBERTa- and T5-style tokenizers."""
+    """(bos ids, separator id, eos ids, pad id) of a tokenizer."""
     bos = tok.cls_token_id if tok.cls_token_id is not None else tok.bos_token_id
     eos = tok.sep_token_id if tok.sep_token_id is not None else tok.eos_token_id
     assert eos is not None, 'tokenizer has neither a separator nor an end-of-sequence token'
@@ -239,7 +234,8 @@ def specials(tok):
     return ([bos] if bos is not None else []), eos, [eos], pad
 
 
-def pad_batch(seqs, pad_id, device, multiple=8, type_ids=None):
+def pad_batch(seqs, pad_id, device, multiple=8):
+    """(token ids, attention mask) of a batch, padded to a multiple of 8 tokens."""
     import torch
     longest = max(len(s) for s in seqs)
     longest = (longest + multiple - 1) // multiple * multiple
@@ -247,12 +243,7 @@ def pad_batch(seqs, pad_id, device, multiple=8, type_ids=None):
     for i, seq in enumerate(seqs):
         ids[i, :len(seq)] = seq
     ids = torch.from_numpy(ids).to(device, non_blocking=True)
-    if type_ids is None:
-        return ids, ids != pad_id
-    types = np.zeros((len(seqs), longest), dtype=np.int64)
-    for i, seq in enumerate(type_ids):
-        types[i, :len(seq)] = seq
-    return ids, ids != pad_id, torch.from_numpy(types).to(device, non_blocking=True)
+    return ids, ids != pad_id
 
 
 # ---------------------------------------------------------------------------
@@ -262,12 +253,6 @@ def recall_table(ranked, gold, ks=KS):
     """ranked: [n, K] product rows by decreasing score. gold: [n]."""
     match = np.asarray(ranked) == np.asarray(gold)[:, None]
     return {f'R@{k}': float(match[:, :k].any(1).mean()) for k in ks if k <= match.shape[1]}
-
-
-def gold_rank(ranked, gold):
-    """1-based rank of the gold product, or 0 when it is outside the list."""
-    match = np.asarray(ranked) == np.asarray(gold)[:, None]
-    return np.where(match.any(1), match.argmax(1) + 1, 0)
 
 
 def fmt(metrics):
@@ -316,19 +301,18 @@ def column_logp(items, scores, valid, temperature):
     return out
 
 
-def test_mix_weights(train, temper=1.0):
+def test_mix_weights(train):
     """Importance weight of every labelled instance (mean 1) for the category mix of the test set.
 
     The labelled set has 350 leaf categories with 20 instances, 100 with 35 and 50 with 190 (35 / 17.5 /
     47.5 % of the instances), while the test queries are spread evenly over the leaves (label-free
-    estimates: about 70 / 20 / 10 %). Reweighting (Lecture 8, domain shift): w = p_test / p_train per size
-    group = 2.0 / 1.14 / 0.21; `temper` < 1 flattens the weights (w ** temper) to keep the effective
-    sample size.
+    estimates: about 70 / 20 / 10 %). Reweighting for this shift: w = p_test / p_train per size group
+    = 2.0 / 1.14 / 0.21.
     """
     from collections import Counter
     counts = Counter(q['category_path'] for q in train)
     size = np.asarray([counts[q['category_path']] for q in train])
-    w = np.where(size <= 20, 2.0, np.where(size <= 40, 1.14, 0.21)) ** temper
+    w = np.where(size <= 20, 2.0, np.where(size <= 40, 1.14, 0.21))
     return w / w.mean()
 
 
@@ -345,8 +329,8 @@ def leaf_prior(train, gold, n_items, offsets):
     by the size group of their leaf category, 0 for products without a labelled instance.
 
     A labelled product of a small leaf is a test answer almost always (about 96 %, label-free estimate from
-    confident test-to-train review matches), one of a large leaf rarely (about 7 %): prior shift between the
-    labelled set and the test set (Lecture 8), corrected by a term added to the score.
+    confident test-to-train review matches), one of a large leaf rarely (about 7 %): a shift of the label
+    prior between the labelled set and the test set, corrected by a term added to the score.
     """
     out = np.zeros(n_items, dtype=np.float32)
     out[gold] = np.asarray(offsets, dtype=np.float32)[leaf_bins(train)]

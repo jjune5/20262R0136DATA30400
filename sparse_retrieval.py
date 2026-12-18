@@ -1,15 +1,18 @@
 """Sparse (BM25-family) retriever: five reviews of an unknown product -> the 50,000-product catalog.
 
-Design (same idea as bm25_baseline.py, but configurable):
+Design:
   * every product is one document made of four fields (title, store, features, description);
   * every query is the bag of words of the five reviews of one instance;
   * score(q, d) = sum_t qw(t, q) * dw(t, d): dw is a precomputed terms x products BM25 weight matrix and
     qw a queries x terms weight matrix, so a batch of queries is scored by one sparse matrix product.
 
 Usage
-    python sparse_retrieval.py          # build the chosen index, evaluate it, write outputs/exp/bm25/*
+    python sparse_retrieval.py          # chosen configuration: top-200 lists of all queries, Kaggle files
     python sparse_retrieval.py --tune   # repeat the coordinate-wise search on the dev split
-    from sparse_retrieval import load_index, score_candidates
+    from sparse_retrieval import view_scorer     # BM25 scores for queries made of a subset of the reviews
+
+Output (outputs/exp/bm25/): top200.npz (hard negatives of the bi-encoder), config.json (held-out recall),
+2023250160_final.csv (tuned BM25) and default/2023250160_final.csv (BM25 with default parameters).
 
 Everything is deterministic (no random numbers; ties are broken by the smaller product row).
 Privacy rule of the course: review text is processed only on this machine.  Nothing in this module prints
@@ -27,15 +30,17 @@ import numpy as np
 import scipy.sparse as sp
 from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS
 
-from matchlib import EXP, PRODUCT_FIELDS, ROOT, fmt, gold_rows, load_data, recall_table, splits
+from matchlib import (EXP, PRODUCT_FIELDS, ROOT, STUDENT_ID, fmt, gold_rows, load_data, recall_table, splits,
+                      write_submission)
 
 OUT = EXP / 'bm25'
-TOKEN = re.compile(r'[^\W_]+')  # runs of letters / digits, exactly the tokens of the baseline
-THREADS = 4                     # CPU budget of this stage (the GPU job needs the other cores)
+TOKEN = re.compile(r'[^\W_]+')  # runs of letters / digits
+THREADS = 4                     # CPU threads used for scoring
 BATCH = 128                     # queries scored per sparse product
 TOP_K = 200
 
-# Configuration equivalent to bm25_baseline.py; every other configuration overrides some of these keys.
+# BM25 with default parameters (Okapi, k1 1.5, b 0.75, all fields concatenated, unigrams, no stemming);
+# every other configuration overrides some of these keys.
 BASELINE = {
     'k1': 1.5, 'b': 0.75,              # term-frequency saturation and length normalisation
     'w_title': 1.0, 'w_store': 1.0, 'w_features': 1.0, 'w_description': 1.0,  # field boosts (token repeats)
@@ -450,6 +455,7 @@ class SparseIndex:
         return tf
 
     def scorer(self, rows):
+        """Scorer for the full five-review queries of the given global rows."""
         return Scorer(self.weights, self.query_weights(rows), self.cfg)
 
 
@@ -468,14 +474,9 @@ class Scorer:
         with ThreadPoolExecutor(THREADS) as pool:
             return list(pool.map(work, range(0, self.n_queries, BATCH)))
 
-    def search(self, k=TOP_K, exclude=None):
-        """(ranks int32 [n, k], scores float32 [n, k]); exclude = product rows removed from the pool."""
-        def work(start):
-            scores = self.dense(start)
-            if exclude is not None:
-                scores[:, exclude] = -np.inf
-            return top_k(scores, k)
-        parts = self._batches(work)
+    def search(self, k=TOP_K):
+        """(ranks int32 [n, k], scores float32 [n, k]) over the whole catalog."""
+        parts = self._batches(lambda start: top_k(self.dense(start), k))
         return np.concatenate([p[0] for p in parts]), np.concatenate([p[1] for p in parts])
 
     def score(self, cands):
@@ -516,9 +517,9 @@ SEARCH = (  # (keys, candidate values), visited in this order; every list contai
 NEAR_TIE = 0.005  # Recall@10 differences up to 5 dev queries are decided by Recall@100 + Recall@200
 
 
-def evaluate(corpus, cfg, rows, gold, exclude=None):
+def evaluate(corpus, cfg, rows, gold):
     """Recall@k of one configuration on the training instances rows (gold = product row per instance)."""
-    ranks, _ = SparseIndex(corpus, cfg).scorer(rows).search(exclude=exclude)
+    ranks, _ = SparseIndex(corpus, cfg).scorer(rows).search()
     return recall_table(ranks, gold[rows])
 
 
@@ -570,61 +571,9 @@ def tune(passes=3):
 
 
 # ---------------------------------------------------------------------------
-# Artifacts of the chosen configuration and the public API
+# Chosen configuration: scorer for review subsets (first_stage.py) and the artifacts of the pipeline
 # ---------------------------------------------------------------------------
-_INDEX = None  # Scorer of the chosen configuration, loaded once per process
-
-
-def _save_npz(path, **arrays):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.stem + '.tmp.npz')
-    np.savez(tmp, **arrays)
-    tmp.replace(path)
-
-
-def _pack(name, matrix):
-    return {f'{name}_data': matrix.data, f'{name}_indices': matrix.indices, f'{name}_indptr': matrix.indptr,
-            f'{name}_shape': np.asarray(matrix.shape)}
-
-
-def _unpack(z, name):
-    parts = (z[f'{name}_data'], z[f'{name}_indices'], z[f'{name}_indptr'])
-    return sp.csr_matrix(parts, shape=tuple(z[f'{name}_shape']))
-
-
-def build_index(corpus=None):
-    """Build the chosen index for all queries (train rows first, then test rows) and cache it on disk."""
-    global _INDEX
-    corpus = corpus or Corpus()
-    _INDEX = SparseIndex(corpus, CHOSEN).scorer(np.arange(corpus.n_queries))
-    _save_npz(OUT / 'index.npz', config=np.asarray(json.dumps(CHOSEN, sort_keys=True)),
-              **_pack('weights', _INDEX.weights), **_pack('queries', _INDEX.queries))
-    return _INDEX
-
-
-def load_index():
-    """Scorer of the chosen configuration for all queries in global-row order; built on first use."""
-    global _INDEX
-    if _INDEX is None and (OUT / 'index.npz').exists():
-        with np.load(OUT / 'index.npz') as z:
-            if json.loads(str(z['config'])) == CHOSEN:
-                _INDEX = Scorer(_unpack(z, 'weights'), _unpack(z, 'queries'), dict(CHOSEN))
-    return _INDEX if _INDEX is not None else build_index()
-
-
-def score_candidates(cands, rows=None):
-    """BM25 scores (float32 [n, C]) of arbitrary candidate product rows.
-
-    cands: int array [n, C]; cands[i] are the candidates of global query row rows[i].  Without rows, cands
-    must cover all queries in global-row order (train rows 0..19999, then the test rows).
-    """
-    index = load_index()
-    if rows is not None:
-        index = Scorer(index.weights, index.queries[np.asarray(rows)], index.cfg)
-    return index.score(cands)
-
-
-_SPARSE = None  # SparseIndex of the chosen configuration (review-subset queries need the term space)
+_SPARSE = None  # SparseIndex of the chosen configuration, built once per process
 
 
 def view_scorer(rows, keep):
@@ -635,34 +584,44 @@ def view_scorer(rows, keep):
     return Scorer(_SPARSE.weights, _SPARSE.view_weights(rows, keep), _SPARSE.cfg)
 
 
+def _save_npz(path, **arrays):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.stem + '.tmp.npz')
+    np.savez(tmp, **arrays)
+    tmp.replace(path)
+
+
 def main():
     start = time.time()
     corpus = Corpus()
-    catalog, train, _ = load_data()
+    catalog, train, test = load_data()
     fit, dev, val = splits(len(train))
     gold = gold_rows(catalog, train)
-    index = build_index(corpus)
+    item_ids = [p['item_id'] for p in catalog]
+    test_rows = np.arange(len(train), corpus.n_queries)
+
+    index = SparseIndex(corpus, CHOSEN).scorer(np.arange(corpus.n_queries))   # train queries first, then test
     print(f'index: {index.weights.shape[0]:,} terms, {index.weights.nnz:,} postings, '
           f'{index.n_queries:,} queries, {index.queries.nnz / index.n_queries:.0f} terms per query', flush=True)
-
     ranks, scores = index.search()
     _save_npz(OUT / 'top200.npz', ranks=ranks, scores=scores)
+    write_submission(OUT / f'{STUDENT_ID}_final.csv', test, ranks[test_rows, :10], item_ids)
     report = {'config': CHOSEN, 'terms': int(index.weights.shape[0]), 'postings': int(index.weights.nnz),
               'dev': recall_table(ranks[dev], gold[dev]), 'val': recall_table(ranks[val], gold[val]),
-              'fit': recall_table(ranks[fit], gold[fit]), 'excluding_other_gold': {}, 'baseline': {}}
-    # Diagnostic: remove the products that are gold for the other labelled instances from the pool.
-    for name, rows, others in (('dev', dev, np.concatenate([fit, val])), ('val', val, np.concatenate([fit, dev]))):
-        subset = Scorer(index.weights, index.queries[rows], index.cfg)
-        report['excluding_other_gold'][name] = recall_table(subset.search(exclude=gold[others])[0], gold[rows])
-        report['baseline'][name] = evaluate(corpus, BASELINE, rows, gold)  # bm25_baseline.py, re-implemented
+              'fit': recall_table(ranks[fit], gold[fit]), 'default': {}}
+
+    default = SparseIndex(corpus, BASELINE)       # BM25 with default parameters: baseline row of the results table
+    for name, rows in (('dev', dev), ('val', val)):
+        report['default'][name] = recall_table(default.scorer(rows).search()[0], gold[rows])
+    write_submission(OUT / 'default' / f'{STUDENT_ID}_final.csv', test, default.scorer(test_rows).search(k=10)[0],
+                     item_ids)
     report['seconds'] = round(time.time() - start, 1)
     with open(OUT / 'config.json', 'w') as file:
         json.dump(report, file, indent=2)
     for name in ('dev', 'val'):
-        print(f'{name} chosen         ' + fmt(report[name]))
-        print(f'{name} other gold out ' + fmt(report['excluding_other_gold'][name]))
-        print(f'{name} baseline       ' + fmt(report['baseline'][name]))
-    print(f'wrote {OUT / "top200.npz"} {ranks.shape} and {OUT / "config.json"} in {report["seconds"]:.0f}s')
+        print(f'{name} tuned   ' + fmt(report[name]))
+        print(f'{name} default ' + fmt(report['default'][name]))
+    print(f'wrote {OUT / "top200.npz"} {ranks.shape} and two Kaggle files in {report["seconds"]:.0f}s')
 
 
 if __name__ == '__main__':
