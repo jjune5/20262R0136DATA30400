@@ -410,3 +410,31 @@ report. No setting was chosen with them.
 
 The pretrained bi-encoder is below tuned BM25 (0.60761); the review-date penalty is worth 2.2 points
 (0.80612 -> 0.82807); matching, category prior and one-to-one term add 1.1 / 0.6 / 1.0 points.
+
+### Reproduction runs from a fresh clone (2026-12-18)
+
+Two fresh clones of the pushed repository were run with the released `run_all.sh` (commits `73f5bc2` and
+`b53f181`; they differ only in README and this log).
+
+**Full retraining** (`GPUS="0 1 2 4" ABLATION=1`, 13:16-19:05 UTC = 5 h 49 min on four A100 GPUs, partly shared;
+bi-encoders 78 min and cross-encoders 114 min, each pair in parallel; reranker scoring 2.5 h). GPU training is
+not bit-exact, so the tuned weights moved to neighbouring values:
+
+| | development run (submitted) | full retraining |
+|---|---|---|
+| bi-encoder (dev): best epoch, dev R@10 | 4, 0.749 | 3, 0.749 |
+| first stage: alpha, delta, k, rho | 0.3, 6, 16, 0.16 | 0.2, 4, 32, 0.08 |
+| final fusion: beta, gamma, delta' | 3, 1, 0.25 | 1, 0.25, 1 |
+| held-out final dev5 / val5 / seen3 / dev3 / val3 | .813 / .817 / .836 / .729 / .732 | .805 / .800 / .865 / .720 / .724 |
+| held-out mix (confirm half) | .775 | .784 |
+| Kaggle public, `final/` | 0.90210 | **0.90472** |
+
+The two `final/` files share the top-1 product for 75.1% of the test queries and 7.95 of 10 ids on average.
+One Kaggle submission (announced) was used for this check.
+
+**Inference only from the released checkpoints** (`trained_models.tar` unpacked into `outputs/exp`,
+`GPUS="2 4"`, 15:49-19:14 UTC = 3 h 25 min on two A100 GPUs shared with the run above): all four training steps
+were skipped, and the first stage and the final fusion chose the same weights as the development run (held-out
+mix .7751). The written file has the same top-1 product for all 19,858 queries and the same top-10 set for 19,834
+(99.88%); the rest are swaps of near-tied candidates (reranker scores differ by about 1e-3 with the batch
+composition). Not submitted: Recall@10 can differ only on those 24 queries.

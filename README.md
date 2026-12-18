@@ -44,7 +44,9 @@ bash run_all.sh                     # one GPU
 GPUS="0 1 2 3" bash run_all.sh      # or: several GPUs (training runs and scoring shards in parallel)
 ```
 
-The submission file is written to `outputs/exp/final/2023250160_final.csv`; logs are in `outputs/logs/`.
+A full run from a fresh clone took 5 h 50 min on four A100 GPUs (bi-encoders 1.3 h, cross-encoders 1.9 h,
+reranker scoring 2.5 h). The submission file is written to `outputs/exp/final/2023250160_final.csv`; logs are in
+`outputs/logs/`.
 Every finished step leaves `outputs/exp/<step>/done` and is skipped when the script is started again, so
 an interrupted run continues where it stopped.
 
@@ -70,7 +72,9 @@ of the report (see the table below).
 
 Every file is `outputs/exp/<folder>/2023250160_final.csv`. `final_single/` (and `be_zero/`, the pretrained
 bi-encoder without fine-tuning) are written only with `ABLATION=1`.
-The scores above are those of the development runs.
+The scores above are those of the development runs. A full retraining of a fresh clone with `run_all.sh` (same
+seeds) wrote a `final/` file that scored **0.90472**; GPU training is not bit-exact, so its tuned fusion weights
+and its file differ slightly from the development run.
 
 ## Pretrained models
 
