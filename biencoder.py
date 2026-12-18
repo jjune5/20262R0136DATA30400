@@ -53,6 +53,8 @@ def parse():
     p.add_argument('--view-len', type=int, default=320, help='token budget of one view')
     p.add_argument('--pseudo', default=None, help='.npz with query (global rows) and item (product rows)')
     p.add_argument('--pseudo-drop', type=float, default=1.0, help='review-subset probability for pseudo-labelled queries')
+    p.add_argument('--mix-temper', type=float, default=0.0, help='> 0: labelled queries are drawn with the importance\n'
+                   'weights of the test category mix, raised to this power (matchlib.test_mix_weights)')
     p.add_argument('--grad-ckpt', action='store_true')
     p.add_argument('--bench', type=int, default=0, help='run N steps, report speed and memory, exit')
     p.add_argument('--select', default='dev', choices=['dev', 'last'])
@@ -230,8 +232,15 @@ def main():
         for i, r in zip(pair_q, ranks):
             pool[int(i)] = r.astype(np.int64)
 
+    draw = None
+    if args.mix_temper > 0:
+        mix = M.test_mix_weights(train, args.mix_temper)
+        w = np.where(pair_q < n_train, mix[np.minimum(pair_q, n_train - 1)], 1.0)       # pseudo-labelled test queries: 1
+        draw = w / w.sum()
+        say(f'category-mix sampling: effective sample size {1.0 / (draw ** 2).sum():.0f} of {len(pair_q)}')
+
     def batches():
-        order = rng.permutation(len(pair_q))
+        order = rng.permutation(len(pair_q)) if draw is None else rng.choice(len(pair_q), len(pair_q), p=draw)
         chunk = args.batch * 50
         groups = []
         for start in range(0, len(order), chunk):

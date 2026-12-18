@@ -65,6 +65,8 @@ def parse():
     p.add_argument('--shard', default=None, help='i/n: score only every n-th query starting at i (parallel scoring)')
     p.add_argument('--score-batch', type=int, default=128)
     p.add_argument('--pseudo', default=None, help='.npz with query (global rows) and item (product rows)')
+    p.add_argument('--mix-temper', type=float, default=0.0, help='> 0: labelled queries are drawn with the importance\n'
+                   'weights of the test category mix, raised to this power (matchlib.test_mix_weights)')
     p.add_argument('--grad-ckpt', action='store_true')
     p.add_argument('--bench', type=int, default=0)
     p.add_argument('--limit', type=int, default=0, help='pilot runs: train on a random subset of N queries')
@@ -224,13 +226,15 @@ def main():
         keep = [M.ALL5] * len(rows) if keep is None else [tuple(int(x) for x in k) for k in keep]
         return rows, keep, store_fit
 
-    def shown(d_row, store):
+    def shown(d_row, store, n_query=0):
         """Known reviews shown at scoring time: the first --mrev usable reviews of the stored instance
-        (test queries: every review of every training instance is usable). Held-out sets show at most
-        --mrev-held, so that a divided instance (two store reviews) looks like every other candidate."""
+        (test queries: every review of every training instance is usable). Held-out sets with 3-review
+        queries show at most --mrev-held, so that a divided instance (two store reviews) looks like every
+        other candidate. Held-out sets with 5-review queries (dev5 / val5; no divided product is the gold
+        there) show --mrev, the number the test set uses, so that they measure the test configuration."""
         if store is store_all:
             return M.ALL5[:args.mrev]
-        return keep_of[int(d_row)][:args.mrev_held]
+        return keep_of[int(d_row)][:args.mrev if n_query == 5 else args.mrev_held]
 
     @torch.no_grad()
     def score(name, depth, limit=0):
@@ -249,7 +253,7 @@ def main():
         built = []
         for q, p in pairs:
             d_row = int(store[p])
-            built.append(build(rows[q], keeps[q], p, d_row, shown(d_row, store) if d_row >= 0 else ()))
+            built.append(build(rows[q], keeps[q], p, d_row, shown(d_row, store, len(keeps[q])) if d_row >= 0 else ()))
         order = np.argsort([-len(b[0]) for b in built], kind='stable')
         flat = np.empty(len(pairs), dtype=np.float32)
         for start in range(0, len(order), args.score_batch):
@@ -292,6 +296,7 @@ def main():
         assert set(pair_q.tolist()) == set(P.labelled.tolist()), 'training candidates do not match the protocol'
         pair_d = gold[pair_q]
         is_pseudo = np.zeros(len(pair_q), dtype=bool)
+        p_show = 1.0
         if args.pseudo:
             with np.load(args.pseudo) as z:
                 pq, pd_, pc = z['query'].astype(np.int64), z['item'].astype(np.int64), z['cands'].astype(np.int64)
@@ -300,11 +305,24 @@ def main():
                 tr_cands[int(r)] = c[:args.train_depth]
             pair_q, pair_d = np.concatenate([pair_q, pq]), np.concatenate([pair_d, pd_])
             is_pseudo = np.concatenate([is_pseudo, np.ones(len(pq), dtype=bool)])
-            say('pseudo-labelled queries', len(pq))
+            # A pseudo-labelled gold with a labelled instance would always show its reviews. Its share among the
+            # pseudo-labels is not the share of seen products among the test queries (confident predictions point
+            # at labelled products more often), so the reviews are shown with a probability that brings
+            # P(gold shows reviews) back to --p-seen, the value used for the labelled queries.
+            share = float((store_fit[pd_] >= 0).mean()) if len(pd_) else 0.0
+            p_show = min(1.0, args.p_seen / max(share, 1e-6))
+            say(f'pseudo-labelled queries {len(pq)} | pointing at a labelled product {share:.3f} | '
+                f'their reviews are shown with probability {p_show:.3f}')
         if args.limit:
             keep = np.random.default_rng(args.seed).permutation(len(pair_q))[:args.limit]
             pair_q, pair_d, is_pseudo = pair_q[keep], pair_d[keep], is_pseudo[keep]
         rng = np.random.default_rng(args.seed)
+        draw = None       # sampling distribution over the training queries (None = every query once per epoch)
+        if args.mix_temper > 0:
+            mix = M.test_mix_weights(train, args.mix_temper)
+            w = np.where(pair_q < n_train, mix[np.minimum(pair_q, n_train - 1)], 1.0)   # pseudo-labelled test queries: 1
+            draw = w / w.sum()
+            say(f'category-mix sampling: effective sample size {1.0 / (draw ** 2).sum():.0f} of {len(pair_q)}')
 
         def pick(keep, size):
             return tuple(sorted(int(x) for x in rng.choice(keep, size, replace=False)))
@@ -316,7 +334,7 @@ def main():
                 q_keep = M.ALL5 if rng.random() < 0.5 else pick(M.ALL5, int(rng.integers(2, 5)))
                 m = int(rng.integers(1, args.mrev + 1))
                 j = int(store_fit[g])
-                pos = (j, pick(keep_of[j], min(m, len(keep_of[j])))) if j >= 0 else (-1, ())
+                pos = (j, pick(keep_of[j], min(m, len(keep_of[j])))) if j >= 0 and rng.random() < p_show else (-1, ())
             else:
                 keep = keep_of[qi]
                 if len(keep) >= 4:
@@ -401,7 +419,8 @@ def main():
             if resumed is not None and resumed['order'] is not None:      # stopped inside this epoch
                 order, running, start = resumed['order'], resumed['running'], first_step
             else:
-                order, running, start = rng.permutation(len(pair_q)), 0.0, 0
+                order = rng.permutation(len(pair_q)) if draw is None else rng.choice(len(pair_q), len(pair_q), p=draw)
+                running, start = 0.0, 0
             resumed = None
             for i in range(start, steps_per_epoch):
                 seqs, types = [], []

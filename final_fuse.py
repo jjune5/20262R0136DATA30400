@@ -1,7 +1,10 @@
 """Stage 3: combine the reranker with the first-stage scores, write the Kaggle file and pseudo-labels.
 
 final = mean cross-encoder logit + beta * z_dense + gamma * z_bm25 + delta * twin bonus     (top-K candidates;
-the twin bonus is the date-adjusted one computed by first_stage.py)
+the twin bonus is the one of first_stage.py in first-stage score units, so delta = 1 keeps its weight)
+Test set only (--excl T,lambda): final += lambda * log column-softmax of the final score over the test queries.
+Every product is the answer of at most one test query, so a candidate that another test query claims
+more strongly is moved down (transductive; not a lecture technique).
 Candidates below the reranked depth keep their first-stage order behind the reranked ones.
 
 Protocol `dev`: (beta, gamma, delta) are tuned on the simulated mixture
@@ -43,6 +46,13 @@ def main():
     p.add_argument('--weights', default=None, help='final_fuse run whose weights are reused')
     p.add_argument('--pseudo', type=float, default=0.0, help='target precision of the pseudo-labels (0 = none)')
     p.add_argument('--pseudo-min', type=float, default=None, help='fixed probability threshold instead')
+    p.add_argument('--no-mix', action='store_true', help='tune on plain averages instead of the test category mix')
+    p.add_argument('--beta', type=float, default=None, help='fixed weights instead of the tuned / reused ones')
+    p.add_argument('--gamma', type=float, default=None)
+    p.add_argument('--delta', type=float, default=None)
+    p.add_argument('--excl', default=None, help='T,lambda of the one-to-one term over the test queries')
+    p.add_argument('--prior-weight', type=float, default=1.0, help='weight of the category prior stored with the test\n'
+                   'candidates (first_stage.py --leaf-prior)')
     p.add_argument('--depth', type=int, default=0, help='rerank only the first N candidates (0 = every scored one)')
     p.add_argument('--ce-weights', default=None, help='comma list of weights for the --ce runs (default: equal)')
     args = p.parse_args()
@@ -96,10 +106,12 @@ def main():
             continue
         ce = sum(weight * scores[:, :depth] for weight, scores in zip(ce_w, per_run))
         data[name] = {'rows': f['rows'], 'ranks': f['ranks'].astype(np.int64), 'ce': ce, 'depth': depth,
-                      'zd': f['zd'][:, :depth], 'zb': f['zb'][:, :depth], 'bonus': f['bonus'][:, :depth]}
+                      'zd': f['zd'][:, :depth], 'zb': f['zb'][:, :depth], 'bonus': f['bonus'][:, :depth],
+                      'prior': f['prior'][:, :depth] if 'prior' in f else 0.0}
 
     def final_score(d, beta, gamma, delta):
-        return d['ce'] + beta * d['zd'] + gamma * d['zb'] + delta * d['bonus']
+        # the category prior of the test set (first_stage.py --leaf-prior) is zero on the held-out sets
+        return d['ce'] + beta * d['zd'] + gamma * d['zb'] + delta * d['bonus'] + args.prior_weight * d['prior']
 
     def rank(d, score):
         order = np.argsort(-score, axis=1, kind='stable')
@@ -111,6 +123,16 @@ def main():
         part = slice(None) if part is None else part
         return M.recall_table(rank(d, score)[0][part], gold[d['rows']][part], ks=ks)
 
+    # held-out queries are weighted so that their category mix is the one of the test set (Lecture 8, reweighting)
+    mixw = np.ones(n_train) if args.no_mix else M.test_mix_weights(train)
+
+    def wr10(name, score, part=None):
+        d = data[name]
+        part = slice(None) if part is None else part
+        rows = d['rows'][part]
+        hit = (rank(d, score)[0][part][:, :10] == gold[rows][:, None]).any(1)
+        return float((hit * mixw[rows]).sum() / mixw[rows].sum())
+
     report = {'args': vars(args)}
     earlier = json.loads((M.EXP / args.weights / 'report.json').read_text()) if args.weights else None
     if earlier:
@@ -120,9 +142,9 @@ def main():
         grid = {}
         for b in (0.0, 0.25, 0.5, 1.0, 1.5, 2.0, 3.0):
             for g in (0.0, 0.25, 0.5, 1.0):
-                for dl in (0.0, 1.0, 2.0, 4.0, 8.0):
-                    seen = recall('seen3', final_score(data['seen3'], b, g, dl), part=P.seen_tune)['R@10']
-                    unseen = recall('dev3', final_score(data['dev3'], b, g, dl))['R@10']
+                for dl in (0.0, 0.25, 0.5, 1.0, 1.5, 2.0, 3.0):
+                    seen = wr10('seen3', final_score(data['seen3'], b, g, dl), part=P.seen_tune)
+                    unseen = wr10('dev3', final_score(data['dev3'], b, g, dl))
                     grid[(b, g, dl)] = {'seen3': seen, 'dev3': unseen, 'mix': args.prior * seen + (1 - args.prior) * unseen}
         beta, gamma, delta = max(grid, key=lambda key: grid[key]['mix'])
         report['grid_top'] = [{'beta': b, 'gamma': g, 'delta': dl, **m}
@@ -130,12 +152,19 @@ def main():
         for row in report['grid_top'][:5]:
             print(row, flush=True)
         print('ce only:', grid[(0.0, 0.0, 0.0)], flush=True)
+    beta = beta if args.beta is None else args.beta
+    gamma = gamma if args.gamma is None else args.gamma
+    delta = delta if args.delta is None else args.delta
     report.update(beta=beta, gamma=gamma, delta=delta)
     print('weights: beta', beta, 'gamma', gamma, 'delta', delta, flush=True)
 
     final = {}
     for name, d in data.items():
         score = final_score(d, beta, gamma, delta)
+        if args.excl and name == 'test':
+            temp, lam = (float(x) for x in args.excl.split(','))
+            head = d['ranks'][:, :d['depth']]
+            score = score + lam * M.column_logp(head, score, np.ones(head.shape, dtype=bool), temp)
         ranked, order = rank(d, score)
         prob = np.take_along_axis(softmax(score), order, axis=1)
         final[name] = {'rows': d['rows'], 'ranks': ranked, 'prob': prob[:, 0]}
@@ -159,6 +188,15 @@ def main():
             if 'val3' in report:
                 line['val3'] = report['val3'][kind]['R@10']
                 line['mix'] = args.prior * seen + (1 - args.prior) * line['val3']
+            if 'val3' in report:        # the same two sets with the test category mix
+                rows_s, rows_v = d['rows'][P.seen_conf], data['val3']['rows']
+                hit_s = (ranks[P.seen_conf][:, :10] == gold[rows_s][:, None]).any(1)
+                kinds_v = {'first_stage': data['val3']['ranks'], 'ce_only': rank(data['val3'], data['val3']['ce'])[0],
+                           'final': final['val3']['ranks']}
+                hit_v = (kinds_v[kind][:, :10] == gold[rows_v][:, None]).any(1)
+                ws, wv = mixw[rows_s], mixw[rows_v]
+                line['mix_weighted'] = args.prior * float((hit_s * ws).sum() / ws.sum()) + \
+                    (1 - args.prior) * float((hit_v * wv).sum() / wv.sum())
             confirm[kind] = line
             print(f'CONFIRM {kind:11s}', ' '.join(f'{key} {value:.4f}' for key, value in line.items()), flush=True)
         report['confirm'] = confirm
@@ -180,10 +218,11 @@ def main():
                     return mine, top1 == gold[part['rows']]
                 (mine_s, ok_s), (mine_u, ok_u) = rates(seen), rates(unseen)
                 w_s, w_u = args.prior, 1 - args.prior
+                m_s, m_u = mixw[seen['rows']] / mixw[seen['rows']].sum(), mixw[unseen['rows']] / mixw[unseen['rows']].sum()
                 for theta in grid:
                     hit_s, hit_u = mine_s & (seen['prob'] >= theta), mine_u & (unseen['prob'] >= theta)
-                    volume = w_s * hit_s.mean() + w_u * hit_u.mean()
-                    right = w_s * (hit_s & ok_s).mean() + w_u * (hit_u & ok_u).mean()
+                    volume = w_s * (hit_s * m_s).sum() + w_u * (hit_u * m_u).sum()
+                    right = w_s * ((hit_s & ok_s) * m_s).sum() + w_u * ((hit_u & ok_u) * m_u).sum()
                     row = {'class': kind, 'threshold': theta, 'coverage': float(volume),
                            'precision': float(right / volume) if volume > 0 else 1.0}
                     table.append(row)

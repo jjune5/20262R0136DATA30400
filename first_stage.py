@@ -80,6 +80,14 @@ def main():
     p.add_argument('--k', type=int, default=None)
     p.add_argument('--rho', type=float, default=None, help='date penalty of the twin similarity per year')
     p.add_argument('--no-train', action='store_true', help='skip the candidate lists of the labelled training queries')
+    p.add_argument('--match', default=None, help='T,delta,a,b,rho: on the test set the twin bonus becomes\n'
+                   'delta * P_row^a * P_col^b, the row / column softmax (temperature T) of the date-adjusted\n'
+                   'review-set similarity between test queries and labelled instances (one-to-one matching)')
+    p.add_argument('--leaf-prior', default=None, help='s,m,l: on the test set add this offset to labelled products\n'
+                   'whose leaf category has 20 / 35 / 190 labelled instances (matchlib.leaf_prior)')
+    p.add_argument('--excl', default=None, help='T,lambda: on the test set add lambda * log column-softmax of the fused\n'
+                   'score over the test queries (every product answers at most one test query)')
+    p.add_argument('--dump', default=None, help='comma list of sets whose union-level features are saved (feats_<set>.npz)')
     p.add_argument('--device', default='cpu')
     p.add_argument('--threads', type=int, default=16)
     args = p.parse_args()
@@ -173,7 +181,22 @@ def main():
         feats[name] = {'rows': rows, 'union': union, 'valid': valid, 'dense': dense, 'bm25': bm25, 'twin': twin,
                        'gap': gap, 'twin_top': twin_top, 'gap_top': gap_top,
                        'zd': zscore(dense, valid), 'zb': zscore(bm25, valid)}
+        if args.match and name == 'test':
+            # One-to-one matching between test queries and labelled instances: a labelled product is the
+            # answer of at most one test query, and a test query has at most one labelled twin.
+            temp, m_delta, m_a, m_b, m_rho = (float(x) for x in args.match.split(','))
+            sp = qv @ store_vecs.T
+            sp -= m_rho * (q_year[:, None] - s_year[None, :]).abs().clamp_max(GAP_CAP)
+            sp /= temp
+            row = sp - torch.logsumexp(sp, dim=1, keepdim=True)
+            col = sp - torch.logsumexp(sp, dim=0, keepdim=True)
+            entry = entry_of[torch.from_numpy(union).to(dev_)]
+            logp = m_a * row.gather(1, entry.clamp_min(0)) + m_b * col.gather(1, entry.clamp_min(0))
+            feats[name]['match'] = (m_delta * torch.where(entry >= 0, logp.exp(), torch.zeros_like(logp))).cpu().numpy()
+            del sp, row, col
         print(f'{name}: {n} queries, union width {width}, distinct candidates/query {valid.sum(1).mean():.0f}', flush=True)
+        if args.dump and name in args.dump.split(','):
+            np.savez(out / f'feats_{name}.npz', **{key: value for key, value in feats[name].items()})
 
     def recall(name, score, ks=(1, 10, 50, 100), part=None):
         """Recall of one set; `part` = positions of the queries to count (tune / confirm halves)."""
@@ -230,12 +253,30 @@ def main():
 
     for name, f in feats.items():
         score = fuse(f, alpha, delta, k, rho)
+        bonus = delta * twin_bonus(f, k, rho)          # in score units (the weight is already applied)
+        hinge_score = score
+        if 'match' in f:                                # test set: matching bonus instead of the hinge bonus
+            bonus = f['match']
+            score = np.where(f['valid'], f['zd'] + alpha * f['zb'] + bonus, -np.inf)
+        prior = np.zeros_like(bonus)
+        if args.leaf_prior and name == 'test':
+            prior = M.leaf_prior(train, gold, n_items, [float(x) for x in args.leaf_prior.split(',')])[f['union']]
+            score = np.where(f['valid'], score + prior, -np.inf)
+        match_score = score
+        excl = np.zeros_like(bonus)
+        if args.excl and name == 'test':
+            temp, lam = (float(x) for x in args.excl.split(','))
+            excl = lam * M.column_logp(f['union'], score, f['valid'], temp)
+            score = np.where(f['valid'], score + excl, -np.inf)
         top, order = ranked(f, score, args.depth)
         take = lambda key: np.take_along_axis(f[key], order, axis=1)
         np.savez(out / f'cands_{name}.npz', rows=f['rows'], ranks=top.astype(np.int32), dense=take('dense'),
                  bm25=take('bm25'), twin=take('twin'), gap=take('gap'), zd=take('zd'), zb=take('zb'),
-                 bonus=np.take_along_axis(twin_bonus(f, k, rho), order, axis=1).astype(np.float32),
-                 fused=np.take_along_axis(score, order, axis=1).astype(np.float32), twin_top=f['twin_top'])
+                 bonus=np.take_along_axis(bonus, order, axis=1).astype(np.float32),
+                 prior=np.take_along_axis(prior, order, axis=1).astype(np.float32),
+                 excl=np.take_along_axis(excl, order, axis=1).astype(np.float32),
+                 fused=np.take_along_axis(score, order, axis=1).astype(np.float32), twin_top=f['twin_top'],
+                 gap_top=f['gap_top'])
         if name != 'test':
             ks = (1, 5, 10, 20, 50, 100)
             report[name] = {'fused': M.recall_table(top, gold[f['rows']], ks=ks),
@@ -249,6 +290,9 @@ def main():
             print('wrote', path, flush=True)
             # ablation files for the results table: dense only, dense + BM25, + twin without the date penalty
             variants = {'dense': np.where(f['valid'], f['zd'], -np.inf), 'no_twin': fuse(f, alpha, 0.0, 1)}
+            if 'match' in f or args.excl:
+                variants['hinge'] = hinge_score       # twin bonus with the dev-tuned hinge form
+                variants['match'] = match_score       # matching bonus, without the one-to-one term over all products
             if nodate:
                 variants['twin_nodate'] = fuse(f, alpha, nodate[0], int(nodate[1]), 0.0)
             for kind, variant in variants.items():

@@ -291,3 +291,64 @@ def write_submission(path, test, ranked_rows, item_ids):
             writer.writerow([query['query_id'], *ids])
     tmp.replace(path)
     return path
+
+
+def column_logp(items, scores, valid, temperature):
+    """log of the softmax over QUERIES of scores / temperature, per product ("column" of the score matrix).
+
+    items / scores / valid are [queries, candidates] arrays; only valid entries take part. For the query
+    with the largest score of a product the value is close to 0; for the others it is about
+    -(gap to that score) / temperature. Used for the one-to-one constraint of the test set: every product
+    is the answer of at most one test query, so a product that another query claims more strongly is
+    less likely to be the answer of this query.
+    """
+    rows_i, cols_i = np.nonzero(valid)
+    prod = items[rows_i, cols_i]
+    val = (scores[rows_i, cols_i] / temperature).astype(np.float64)
+    order = np.argsort(prod, kind='stable')
+    ps, vs = prod[order], val[order]
+    starts = np.flatnonzero(np.r_[True, ps[1:] != ps[:-1]])
+    group = np.repeat(np.arange(len(starts)), np.diff(np.r_[starts, len(ps)]))
+    top = np.maximum.reduceat(vs, starts)
+    lse = top + np.log(np.add.reduceat(np.exp(vs - top[group]), starts))
+    out = np.zeros(scores.shape, dtype=np.float32)
+    out[rows_i[order], cols_i[order]] = (vs - lse[group]).astype(np.float32)
+    return out
+
+
+def test_mix_weights(train, temper=1.0):
+    """Importance weight of every labelled instance (mean 1) for the category mix of the test set.
+
+    The labelled set has 350 leaf categories with 20 instances, 100 with 35 and 50 with 190 (35 / 17.5 /
+    47.5 % of the instances), while the test queries are spread evenly over the leaves (label-free
+    estimates: about 70 / 20 / 10 %). Reweighting (Lecture 8, domain shift): w = p_test / p_train per size
+    group = 2.0 / 1.14 / 0.21; `temper` < 1 flattens the weights (w ** temper) to keep the effective
+    sample size.
+    """
+    from collections import Counter
+    counts = Counter(q['category_path'] for q in train)
+    size = np.asarray([counts[q['category_path']] for q in train])
+    w = np.where(size <= 20, 2.0, np.where(size <= 40, 1.14, 0.21)) ** temper
+    return w / w.mean()
+
+
+def leaf_bins(train):
+    """Size group of the leaf category of every labelled instance: 0 = 20 instances, 1 = 35, 2 = 190."""
+    from collections import Counter
+    counts = Counter(q['category_path'] for q in train)
+    size = np.asarray([counts[q['category_path']] for q in train])
+    return np.where(size <= 20, 0, np.where(size <= 40, 1, 2))
+
+
+def leaf_prior(train, gold, n_items, offsets):
+    """Score offset of every product for the test set: offsets = (small, medium, large) for labelled products
+    by the size group of their leaf category, 0 for products without a labelled instance.
+
+    A labelled product of a small leaf is a test answer almost always (about 96 %, label-free estimate from
+    confident test-to-train review matches), one of a large leaf rarely (about 7 %): prior shift between the
+    labelled set and the test set (Lecture 8), corrected by a term added to the score.
+    """
+    out = np.zeros(n_items, dtype=np.float32)
+    out[gold] = np.asarray(offsets, dtype=np.float32)[leaf_bins(train)]
+    return out
+
