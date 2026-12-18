@@ -410,9 +410,17 @@ class SparseIndex:
 
     def query_weights(self, rows):
         """Queries x terms weight matrix (CSR) for global query rows (train queries first, then test)."""
-        cfg, space, rows = self.cfg, self.space, np.asarray(rows)
-        counts = space.review_counts((rows[:, None] * 5 + np.arange(5)).ravel())
-        owner = np.repeat(np.arange(counts.shape[0]), np.diff(counts.indptr)) // 5
+        rows = np.asarray(rows)
+        return self.view_weights(rows, np.tile(np.arange(5), (len(rows), 1)))
+
+    def view_weights(self, rows, keep):
+        """Like query_weights, but query i only uses the reviews keep[i] (positions 0..4) of instance rows[i].
+
+        keep is an int array [n, m]; m = 5 with keep = 0..4 reproduces query_weights exactly."""
+        cfg, space, rows, keep = self.cfg, self.space, np.asarray(rows), np.asarray(keep)
+        m = keep.shape[1]
+        counts = space.review_counts((rows[:, None] * 5 + keep).ravel())
+        owner = np.repeat(np.arange(counts.shape[0]), np.diff(counts.indptr)) // m
         shape = (len(rows), space.n_terms)
         tf = _count_matrix(owner, counts.indices, shape)                        # reviews containing the term
         rf = tf.data.copy()
@@ -433,7 +441,7 @@ class SparseIndex:
             # Review-side idf from the training reviews; a training query's own five reviews are left out so
             # that training and test queries are weighted in exactly the same way.
             own = np.repeat(rows < self.corpus.n_train, np.diff(tf.indptr))
-            n = 5 * self.corpus.n_train - 5 * own
+            n = 5 * self.corpus.n_train - m * own
             df = space.review_df[tf.indices] - own * rf
             weight *= (np.log1p((n - df + 0.5) / (df + 0.5)) / np.log(10 * self.corpus.n_train + 2)) ** cfg['qidf']
         weight[np.diff(self.weights.indptr)[tf.indices] == 0] = 0.0  # terms without any product
@@ -614,6 +622,17 @@ def score_candidates(cands, rows=None):
     if rows is not None:
         index = Scorer(index.weights, index.queries[np.asarray(rows)], index.cfg)
     return index.score(cands)
+
+
+_SPARSE = None  # SparseIndex of the chosen configuration (review-subset queries need the term space)
+
+
+def view_scorer(rows, keep):
+    """Scorer for queries made of a subset of the reviews: query i = reviews keep[i] of instance rows[i]."""
+    global _SPARSE
+    if _SPARSE is None:
+        _SPARSE = SparseIndex(Corpus(), CHOSEN)
+    return Scorer(_SPARSE.weights, _SPARSE.view_weights(rows, keep), _SPARSE.cfg)
 
 
 def main():

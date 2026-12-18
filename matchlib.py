@@ -68,6 +68,62 @@ def gold_rows(catalog, train):
 
 
 # ---------------------------------------------------------------------------
+# "Seen product" simulation
+# ---------------------------------------------------------------------------
+# Part of the test queries describe a product that also owns a labelled training instance (other
+# reviews of the same product). dev / validation never contain such a query, because every training
+# instance has a distinct product. To measure that case locally, the five reviews of N_SEEN fit
+# instances are divided: two reviews stay in the training set as the (smaller) labelled instance of
+# the product, the other three become a held-out "seen product" query.
+N_SEEN = 2000
+ALL5 = (0, 1, 2, 3, 4)
+
+
+def seen_split(fit, n_seen=N_SEEN, seed=44):
+    """(rows, store_keep [n, 2], query_keep [n, 3]): review positions of the store part and of the held-out query."""
+    rng = np.random.default_rng(seed)
+    rows = np.sort(rng.choice(np.asarray(fit), n_seen, replace=False))
+    perm = np.stack([rng.permutation(5) for _ in rows])
+    return rows, np.sort(perm[:, :2], axis=1), np.sort(perm[:, 2:], axis=1)
+
+
+def three_of_five(rows, seed=45):
+    """A fixed random 3-review subset per instance (queries of the same size as the seen-product queries)."""
+    rng = np.random.default_rng(seed)
+    return np.stack([np.sort(rng.permutation(5)[:3]) for _ in rows])
+
+
+class Protocol:
+    """Which reviews of which training instances may be used as labelled data.
+
+    dev: fit instances are labelled; the N_SEEN divided instances keep only their two store reviews;
+         dev / validation instances are unlabelled (treated exactly like test queries).
+    all: every training instance is labelled with its five reviews (final models; nothing is held out).
+    """
+
+    def __init__(self, n_train, mode='dev'):
+        assert mode in ('dev', 'all')
+        self.mode, self.n_train = mode, n_train
+        self.fit, self.dev, self.val = splits(n_train)
+        self.seen_rows, self.seen_store, self.seen_query = seen_split(self.fit)
+        self.dev3, self.val3 = three_of_five(self.dev, 45), three_of_five(self.val, 46)
+        allowed = {}
+        if mode == 'dev':
+            for i in self.fit:
+                allowed[int(i)] = ALL5
+            for i, keep in zip(self.seen_rows, self.seen_store):
+                allowed[int(i)] = tuple(int(k) for k in keep)
+        else:
+            for i in range(n_train):
+                allowed[i] = ALL5
+        self.allowed = allowed                                  # labelled instance -> usable review positions
+        self.labelled = np.asarray(sorted(allowed), dtype=np.int64)
+
+    def store_keep(self, i):
+        return self.allowed[int(i)]
+
+
+# ---------------------------------------------------------------------------
 # Token caches (ragged arrays: flat token ids + offsets)
 # ---------------------------------------------------------------------------
 class Ragged:
@@ -170,6 +226,15 @@ def pack_product(fields, pi, budget, sep_id, title_cap=96, store_cap=16):
         if body:
             out += [sep_id] + body
     return out[:budget]
+
+
+def specials(tok):
+    """(bos ids, separator id, eos ids, pad id) for BERT-, RoBERTa- and T5-style tokenizers."""
+    bos = tok.cls_token_id if tok.cls_token_id is not None else tok.bos_token_id
+    eos = tok.sep_token_id if tok.sep_token_id is not None else tok.eos_token_id
+    assert eos is not None, 'tokenizer has neither a separator nor an end-of-sequence token'
+    pad = tok.pad_token_id if tok.pad_token_id is not None else eos
+    return ([bos] if bos is not None else []), eos, [eos], pad
 
 
 def pad_batch(seqs, pad_id, device, multiple=8, type_ids=None):
