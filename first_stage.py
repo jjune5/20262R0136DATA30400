@@ -148,8 +148,10 @@ def main():
             q = qv[start:start + 512]
             scores = q @ docs.T
             sim = q @ store_vecs.T
+            own_entry = None
             if own is not None:   # a labelled instance is not its own twin
-                sim[torch.arange(len(q), device=dev_), torch.from_numpy(own[start:start + 512]).to(dev_)] = -1.0
+                own_entry = torch.from_numpy(own[start:start + 512]).to(dev_)
+                sim[torch.arange(len(q), device=dev_), own_entry] = -1.0
             top = sim.topk(TWIN_KEEP)
             twin_top[start:start + 512] = top.values.cpu().numpy()
             years_apart = (q_year[start:start + 512, None] - s_year[None, :]).abs().clamp_max(GAP_CAP)
@@ -160,9 +162,12 @@ def main():
             union[start:start + 512] = block.cpu().numpy()
             dense[start:start + 512] = scores.gather(1, block).cpu().numpy()
             entry = entry_of[block]
+            if own_entry is not None:      # the query's own product looks like a product without a stored instance
+                entry = torch.where(entry == own_entry[:, None], torch.full_like(entry, -1), entry)
             t = sim.gather(1, entry.clamp_min(0))
-            twin[start:start + 512] = torch.where(entry >= 0, t, torch.full_like(t, float('nan'))).cpu().numpy()
-            gap[start:start + 512] = years_apart.gather(1, entry.clamp_min(0)).cpu().numpy()
+            nan = torch.full_like(t, float('nan'))
+            twin[start:start + 512] = torch.where(entry >= 0, t, nan).cpu().numpy()
+            gap[start:start + 512] = torch.where(entry >= 0, years_apart.gather(1, entry.clamp_min(0)), nan).cpu().numpy()
         valid = first_occurrence(union)
         bm25 = np.asarray(scorer.score(union), dtype=np.float32)
         feats[name] = {'rows': rows, 'union': union, 'valid': valid, 'dense': dense, 'bm25': bm25, 'twin': twin,
@@ -170,16 +175,20 @@ def main():
                        'zd': zscore(dense, valid), 'zb': zscore(bm25, valid)}
         print(f'{name}: {n} queries, union width {width}, distinct candidates/query {valid.sum(1).mean():.0f}', flush=True)
 
-    def recall(name, score, ks=(1, 10, 50, 100)):
+    def recall(name, score, ks=(1, 10, 50, 100), part=None):
+        """Recall of one set; `part` = positions of the queries to count (tune / confirm halves)."""
         f = feats[name]
         top, _ = ranked(f, score, 100)
-        return M.recall_table(top, gold[f['rows']], ks=ks)
+        part = slice(None) if part is None else part
+        return M.recall_table(top[part], gold[f['rows']][part], ks=ks)
 
     report = {'args': vars(args)}
     alpha, delta, k, rho = args.alpha, args.delta, args.k, args.rho
+    nodate = None     # (delta, k) of the best twin bonus without the date penalty (ablation)
     if args.weights:
         prior = json.loads((M.EXP / args.weights / 'report.json').read_text())
         alpha, delta, k, rho = prior['alpha'], prior['delta'], prior['k'], prior.get('rho', 0.0)
+        nodate = prior.get('nodate')
     elif args.protocol == 'dev' and None in (alpha, delta, k, rho):
         # 1) alpha without the twin channel on the 5-review dev queries (comparable with earlier experiments)
         grid_a = {a: recall('dev5', fuse(feats['dev5'], a, 0.0, 1)) for a in (0.0, 0.2, 0.3, 0.4, 0.5, 0.6, 0.8, 1.0)}
@@ -192,9 +201,9 @@ def main():
         for d in (0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0, 24.0):
             for kk in (2, 4, 8, 16, 32):
                 for rr in ((0.0, 0.02, 0.04, 0.08, 0.16, 0.32) if args.rho is None else (args.rho,)):
-                    seen = recall('seen3', fuse(feats['seen3'], alpha, d, kk, rr))['R@10']
-                    unseen = 0.5 * (recall('dev3', fuse(feats['dev3'], alpha, d, kk, rr))['R@10']
-                                    + recall('val3', fuse(feats['val3'], alpha, d, kk, rr))['R@10'])
+                    # tuned on one half of the seen-product queries and on dev3; the other half and val3 confirm
+                    seen = recall('seen3', fuse(feats['seen3'], alpha, d, kk, rr), part=P.seen_tune)['R@10']
+                    unseen = recall('dev3', fuse(feats['dev3'], alpha, d, kk, rr))['R@10']
                     grid_t[(d, kk, rr)] = {'seen3': seen, 'unseen3': unseen,
                                            'mix': args.prior * seen + (1 - args.prior) * unseen}
                     if d == 0.0:
@@ -206,15 +215,17 @@ def main():
         for (d, kk, rr), m in sorted(grid_t.items(), key=lambda item: -item[1]['mix'])[:8]:
             print(f'delta {d} k {kk} rho {rr}: seen3 {m["seen3"]:.4f} unseen3 {m["unseen3"]:.4f} mix {m["mix"]:.4f}', flush=True)
         no_date = {key: m for key, m in grid_t.items() if key[2] == 0.0}
-        nd = max(no_date, key=lambda key: no_date[key]['mix'])
-        print('best without dates:', nd, no_date[nd], flush=True)
+        if no_date:      # empty when --rho fixes a non-zero value
+            nd = max(no_date, key=lambda key: no_date[key]['mix'])
+            print('best without dates:', nd, no_date[nd], flush=True)
+            nodate = [nd[0], nd[1]]
         print('no twin:', grid_t[min(grid_t)], flush=True)
         delta = delta if delta is not None else best[0]
         k = k if k is not None else best[1]
         rho = rho if rho is not None else best[2]
     rho = 0.0 if rho is None else rho
     assert None not in (alpha, delta, k), 'give --alpha --delta --k or --weights'
-    report.update(alpha=alpha, delta=delta, k=k, rho=rho)
+    report.update(alpha=alpha, delta=delta, k=k, rho=rho, nodate=nodate)
     print('weights: alpha', alpha, 'delta', delta, 'k', k, 'rho', rho, flush=True)
 
     for name, f in feats.items():
@@ -236,13 +247,25 @@ def main():
         else:
             path = M.write_submission(out / f'{M.STUDENT_ID}_final.csv', test, top[:, :10], item_ids)
             print('wrote', path, flush=True)
-            no_twin, _ = ranked(f, fuse(f, alpha, 0.0, 1), 10)
-            M.write_submission(out / 'no_twin' / f'{M.STUDENT_ID}_final.csv', test, no_twin, item_ids)
+            # ablation files for the results table: dense only, dense + BM25, + twin without the date penalty
+            variants = {'dense': np.where(f['valid'], f['zd'], -np.inf), 'no_twin': fuse(f, alpha, 0.0, 1)}
+            if nodate:
+                variants['twin_nodate'] = fuse(f, alpha, nodate[0], int(nodate[1]), 0.0)
+            for kind, variant in variants.items():
+                M.write_submission(out / kind / f'{M.STUDENT_ID}_final.csv', test, ranked(f, variant, 10)[0], item_ids)
             # share of test queries whose first candidate is a training product (seen-product rate estimate)
             seen_product = np.zeros(n_items, dtype=bool)
             seen_product[gold] = True
             report['test_top1_is_training_product'] = float(seen_product[top[:, 0]].mean())
             print('test top-1 is a training product:', report['test_top1_is_training_product'], flush=True)
+    if args.protocol == 'dev':   # numbers no selection has seen: confirm half of seen3, val3
+        confirm = {}
+        for kind, (d_, k_, r_) in {'fused': (delta, k, rho), 'no_twin': (0.0, 1, 0.0)}.items():
+            seen = recall('seen3', fuse(feats['seen3'], alpha, d_, k_, r_), part=P.seen_conf)['R@10']
+            unseen = recall('val3', fuse(feats['val3'], alpha, d_, k_, r_))['R@10']
+            confirm[kind] = {'seen3_confirm': seen, 'val3': unseen, 'mix': args.prior * seen + (1 - args.prior) * unseen}
+            print(f'CONFIRM {kind:8s} seen3(confirm half) {seen:.4f} val3 {unseen:.4f} mix {confirm[kind]["mix"]:.4f}', flush=True)
+        report['confirm'] = confirm
     (out / 'report.json').write_text(json.dumps(report, indent=1))
 
 

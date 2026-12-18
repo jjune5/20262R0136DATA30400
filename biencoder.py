@@ -58,7 +58,10 @@ def parse():
     p.add_argument('--select', default='dev', choices=['dev', 'last'])
     p.add_argument('--overwrite', action='store_true')
     p.add_argument('--seed', type=int, default=M.SEED)
-    return p.parse_args()
+    args = p.parse_args()
+    if args.protocol == 'all':   # dev / val are training data: nothing to select on
+        args.select = 'last'
+    return args
 
 
 class Encoder(torch.nn.Module):
@@ -183,7 +186,10 @@ def main():
     if args.grad_ckpt:
         model.backbone.gradient_checkpointing_enable()
     if args.init:
-        model.load_state_dict(torch.load(args.init, map_location='cuda', weights_only=True)['model'])
+        state = torch.load(args.init, map_location='cuda', weights_only=True)
+        trained_on = state.get('args', {}).get('protocol', 'dev')
+        assert args.protocol == 'all' or trained_on == 'dev', f'{args.init} was trained on every label (protocol all)'
+        model.load_state_dict(state['model'])
         say('initialised from', args.init)
     decay = [p for n, p in model.named_parameters() if p.ndim > 1]
     no_decay = [p for n, p in model.named_parameters() if p.ndim <= 1]
@@ -312,6 +318,8 @@ def main():
         history.append({'epoch': epoch, 'sup': run_sup / max(1, i), 'view': run_view / max(1, i), **report})
         state = {'model': model.state_dict(), 'epoch': epoch, 'args': vars(args)}
         torch.save(state, out / 'last.pt')
+        if args.protocol == 'all':     # no held-out data to select on: keep every epoch, choose with the dev-protocol run
+            torch.save(state, out / f'epoch{epoch}.pt')
         if report['dev']['R@10'] > best:
             best, best_epoch = report['dev']['R@10'], epoch
             if args.select == 'dev':

@@ -5,13 +5,17 @@ the twin bonus is the date-adjusted one computed by first_stage.py)
 Candidates below the reranked depth keep their first-stage order behind the reranked ones.
 
 Protocol `dev`: (beta, gamma, delta) are tuned on the simulated mixture
-    prior * Recall@10(seen3) + (1 - prior) * Recall@10(dev3)
-and confirmed on dev5 / val5 (5-review queries of unseen products).
-Protocol `all` (final models trained on every label): the weights are reused from a dev run (--weights).
+    prior * Recall@10(tune half of seen3) + (1 - prior) * Recall@10(dev3)
+and confirmed on sets no selection has seen: the other half of seen3, val3, and dev5 / val5.
+Protocol `all` (final models trained on every label): weights and thresholds come from a dev run (--weights).
 
---pseudo P writes pseudo-labels for self-training: unlabelled queries (test, and dev / val in the dev
-protocol, which are processed exactly like test queries) whose top-1 probability is at least the
-threshold that reaches precision P on the held-out queries.
+--pseudo P writes pseudo-labels for self-training (Lecture 6): unlabelled queries (test, and dev / val in
+the dev protocol, which are processed exactly like test queries) whose top-1 probability reaches a
+threshold. Class-aware thresholding (Tutorial 2): one threshold for predictions that point to a product
+with a labelled instance and one for the other products, each the smallest value that reaches precision
+P on the held-out mixture (confirm half of seen3 and val3, weighted by the prior).
+Under protocol dev, pseudo.npz leaves out test pairs whose product belongs to a dev / val / divided instance,
+because the test pass saw those instances' labels in its store.
 
 Prints ids, counts and scores only.
 """
@@ -39,6 +43,8 @@ def main():
     p.add_argument('--weights', default=None, help='final_fuse run whose weights are reused')
     p.add_argument('--pseudo', type=float, default=0.0, help='target precision of the pseudo-labels (0 = none)')
     p.add_argument('--pseudo-min', type=float, default=None, help='fixed probability threshold instead')
+    p.add_argument('--depth', type=int, default=0, help='rerank only the first N candidates (0 = every scored one)')
+    p.add_argument('--ce-weights', default=None, help='comma list of weights for the --ce runs (default: equal)')
     args = p.parse_args()
 
     catalog, train, test = M.load_data()
@@ -48,7 +54,13 @@ def main():
     out = M.EXP / args.name
     out.mkdir(parents=True, exist_ok=True)
     runs = args.ce.split(',')
-    names = ['dev5', 'val5', 'seen3', 'dev3', 'test'] if args.protocol == 'dev' else ['test']
+    ce_w = [float(x) for x in args.ce_weights.split(',')] if args.ce_weights else [1.0] * len(runs)
+    assert len(ce_w) == len(runs)
+    ce_w = [w / sum(ce_w) for w in ce_w]
+    P = M.Protocol(n_train, args.protocol)
+    names = ['dev5', 'val5', 'seen3', 'dev3', 'val3', 'test'] if args.protocol == 'dev' else ['test']
+    has_store = np.zeros(len(catalog), dtype=bool)      # products with a labelled instance in this protocol
+    has_store[gold[P.labelled]] = True
 
     def load_scores(run, name):
         """Scores of one set, merged over shards and aligned with the query order of the candidate file."""
@@ -68,20 +80,22 @@ def main():
     for name in names:
         with np.load(M.EXP / args.cands / f'cands_{name}.npz') as z:
             f = {key: z[key] for key in z.files}
-        ce, depth = 0.0, None
+        per_run, depth = [], None
         try:
             for run in runs:
                 picks, cands, scores = load_scores(run, name)
                 assert len(picks) == len(f['rows']) and (picks == np.arange(len(picks))).all(), f'{run}/{name}: incomplete scores'
-                depth = scores.shape[1] if depth is None else min(depth, scores.shape[1])
+                width = min(scores.shape[1], args.depth) if args.depth else scores.shape[1]
+                depth = width if depth is None else min(depth, width)
                 assert (cands[:, :depth] == f['ranks'][:, :depth]).all(), f'{run}/{name} was scored on other candidates'
-                ce = ce + scores / len(runs)
+                per_run.append(scores)
         except AssertionError as error:
-            if name == 'test':
+            if name == 'test' and args.protocol == 'all':
                 raise
             print('skipping', name, '-', error, flush=True)
             continue
-        data[name] = {'rows': f['rows'], 'ranks': f['ranks'].astype(np.int64), 'ce': ce[:, :depth], 'depth': depth,
+        ce = sum(weight * scores[:, :depth] for weight, scores in zip(ce_w, per_run))
+        data[name] = {'rows': f['rows'], 'ranks': f['ranks'].astype(np.int64), 'ce': ce, 'depth': depth,
                       'zd': f['zd'][:, :depth], 'zb': f['zb'][:, :depth], 'bonus': f['bonus'][:, :depth]}
 
     def final_score(d, beta, gamma, delta):
@@ -92,21 +106,22 @@ def main():
         head = np.take_along_axis(d['ranks'][:, :d['depth']], order, axis=1)
         return np.concatenate([head, d['ranks'][:, d['depth']:]], axis=1), order
 
-    def recall(name, score, ks=(1, 5, 10, 20)):
+    def recall(name, score, ks=(1, 5, 10, 20), part=None):
         d = data[name]
-        return M.recall_table(rank(d, score)[0], gold[d['rows']], ks=ks)
+        part = slice(None) if part is None else part
+        return M.recall_table(rank(d, score)[0][part], gold[d['rows']][part], ks=ks)
 
     report = {'args': vars(args)}
-    if args.weights:
-        prior = json.loads((M.EXP / args.weights / 'report.json').read_text())
-        beta, gamma, delta = prior['beta'], prior['gamma'], prior['delta']
+    earlier = json.loads((M.EXP / args.weights / 'report.json').read_text()) if args.weights else None
+    if earlier:
+        beta, gamma, delta = earlier['beta'], earlier['gamma'], earlier['delta']
     else:
         assert args.protocol == 'dev', '--protocol all needs --weights'
         grid = {}
         for b in (0.0, 0.25, 0.5, 1.0, 1.5, 2.0, 3.0):
             for g in (0.0, 0.25, 0.5, 1.0):
                 for dl in (0.0, 1.0, 2.0, 4.0, 8.0):
-                    seen = recall('seen3', final_score(data['seen3'], b, g, dl))['R@10']
+                    seen = recall('seen3', final_score(data['seen3'], b, g, dl), part=P.seen_tune)['R@10']
                     unseen = recall('dev3', final_score(data['dev3'], b, g, dl))['R@10']
                     grid[(b, g, dl)] = {'seen3': seen, 'dev3': unseen, 'mix': args.prior * seen + (1 - args.prior) * unseen}
         beta, gamma, delta = max(grid, key=lambda key: grid[key]['mix'])
@@ -118,11 +133,12 @@ def main():
     report.update(beta=beta, gamma=gamma, delta=delta)
     print('weights: beta', beta, 'gamma', gamma, 'delta', delta, flush=True)
 
-    held_conf, held_ok = [], []
+    final = {}
     for name, d in data.items():
         score = final_score(d, beta, gamma, delta)
         ranked, order = rank(d, score)
         prob = np.take_along_axis(softmax(score), order, axis=1)
+        final[name] = {'rows': d['rows'], 'ranks': ranked, 'prob': prob[:, 0]}
         np.savez(out / f'final_{name}.npz', rows=d['rows'], ranks=ranked.astype(np.int32), prob=prob.astype(np.float32))
         if name == 'test':
             path = M.write_submission(out / f'{M.STUDENT_ID}_final.csv', test, ranked[:, :10], item_ids)
@@ -133,43 +149,72 @@ def main():
                         'ce_only': recall(name, d['ce']), 'final': M.recall_table(ranked, gold[d['rows']], ks=ks)}
         for kind, m in report[name].items():
             print(f'{name:6s} {kind:11s}', M.fmt(m), flush=True)
-        if name in ('dev5', 'val5'):   # processed exactly like test queries: honest precision of the pseudo-labels
-            held_conf.append(prob[:, 0])
-            held_ok.append(ranked[:, 0] == gold[d['rows']])
-    if 'seen3' in report and 'dev3' in report:
-        report['mix3'] = args.prior * report['seen3']['final']['R@10'] + (1 - args.prior) * report['dev3']['final']['R@10']
-        print('mix3', round(report['mix3'], 4), flush=True)
+    if 'seen3' in data and 'dev3' in data:
+        d = data['seen3']
+        parts = {'first_stage': d['ranks'], 'ce_only': rank(d, d['ce'])[0], 'final': final['seen3']['ranks']}
+        confirm = {}
+        for kind, ranks in parts.items():
+            seen = M.recall_table(ranks[P.seen_conf], gold[d['rows']][P.seen_conf], ks=(10,))['R@10']
+            line = {'seen3_confirm': seen}
+            if 'val3' in report:
+                line['val3'] = report['val3'][kind]['R@10']
+                line['mix'] = args.prior * seen + (1 - args.prior) * line['val3']
+            confirm[kind] = line
+            print(f'CONFIRM {kind:11s}', ' '.join(f'{key} {value:.4f}' for key, value in line.items()), flush=True)
+        report['confirm'] = confirm
 
     if args.pseudo or args.pseudo_min is not None:
-        threshold = args.pseudo_min
-        if held_conf:
-            conf, ok = np.concatenate(held_conf), np.concatenate(held_ok)
+        grid = (0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.85, 0.9, 0.95, 0.98, 0.99)
+        thresholds = {'store': args.pseudo_min, 'new': args.pseudo_min}
+        if args.pseudo_min is None and earlier and 'pseudo' in earlier:
+            thresholds = dict(earlier['pseudo']['thresholds'])
+        elif args.pseudo_min is None:
+            assert 'seen3' in final and 'val3' in final, 'thresholds need the held-out sets or --weights / --pseudo-min'
+            seen = {key: value[P.seen_conf] for key, value in final['seen3'].items()}
+            unseen = final['val3']
             table = []
-            for theta in (0.5, 0.6, 0.7, 0.8, 0.85, 0.9, 0.95, 0.98, 0.99):
-                keep = conf >= theta
-                table.append({'threshold': theta, 'coverage': float(keep.mean()),
-                              'precision': float(ok[keep].mean()) if keep.any() else 1.0})
-                print(table[-1], flush=True)
-                if threshold is None and table[-1]['precision'] >= args.pseudo:
-                    threshold = theta
+            for kind in ('store', 'new'):
+                def rates(part):
+                    top1 = part['ranks'][:, 0]
+                    mine = has_store[top1] if kind == 'store' else ~has_store[top1]
+                    return mine, top1 == gold[part['rows']]
+                (mine_s, ok_s), (mine_u, ok_u) = rates(seen), rates(unseen)
+                w_s, w_u = args.prior, 1 - args.prior
+                for theta in grid:
+                    hit_s, hit_u = mine_s & (seen['prob'] >= theta), mine_u & (unseen['prob'] >= theta)
+                    volume = w_s * hit_s.mean() + w_u * hit_u.mean()
+                    right = w_s * (hit_s & ok_s).mean() + w_u * (hit_u & ok_u).mean()
+                    row = {'class': kind, 'threshold': theta, 'coverage': float(volume),
+                           'precision': float(right / volume) if volume > 0 else 1.0}
+                    table.append(row)
+                    print(row, flush=True)
+                    if thresholds[kind] is None and row['precision'] >= args.pseudo:
+                        thresholds[kind] = theta
+                if thresholds[kind] is None:
+                    thresholds[kind] = grid[-1]
             report['pseudo_table'] = table
-        assert threshold is not None, 'no threshold reaches the requested precision; use --pseudo-min'
-        q, item, cands = [], [], []
+        q, item, cands, conf = [], [], [], []
         for name in ('test', 'dev5', 'val5'):
-            if name not in data:
+            if name not in final:
                 continue
-            with np.load(out / f'final_{name}.npz') as z:
-                keep = z['prob'][:, 0] >= threshold
-                q.append(z['rows'][keep])
-                item.append(z['ranks'][keep, 0])
-                cands.append(z['ranks'][keep])
-        q, item, cands = np.concatenate(q), np.concatenate(item).astype(np.int64), np.concatenate(cands)
-        seen_product = np.zeros(len(catalog), dtype=bool)
-        seen_product[gold] = True
-        np.savez(out / 'pseudo.npz', query=q, item=item, cands=cands)
-        report['pseudo'] = {'threshold': threshold, 'pairs': int(len(q)), 'test_pairs': int((q >= n_train).sum()),
-                            'share_training_products': float(seen_product[item].mean()),
+            f = final[name]
+            top1 = f['ranks'][:, 0]
+            keep = f['prob'] >= np.where(has_store[top1], thresholds['store'], thresholds['new'])
+            q.append(f['rows'][keep])
+            item.append(top1[keep])
+            cands.append(f['ranks'][keep])
+            conf.append(f['prob'][keep])
+        q, item, cands, conf = np.concatenate(q), np.concatenate(item).astype(np.int64), np.concatenate(cands), np.concatenate(conf)
+        report['pseudo'] = {'thresholds': thresholds, 'pairs': int(len(q)), 'test_pairs': int((q >= n_train).sum()),
+                            'share_training_products': float(has_store[item].mean()) if len(q) else 0.0,
                             'distinct_items': int(len(np.unique(item)))}
+        if args.protocol == 'dev':
+            touched = np.zeros(len(catalog), dtype=bool)   # products whose labels / held-out reviews the test store saw
+            touched[gold[np.concatenate([P.dev, P.val, P.seen_rows])]] = True
+            clean = ~((q >= n_train) & touched[item])
+            q, item, cands, conf = q[clean], item[clean], cands[clean], conf[clean]
+            report['pseudo']['pairs_dev_student'] = int(clean.sum())
+        np.savez(out / 'pseudo.npz', query=q, item=item, cands=cands.astype(np.int32), prob=conf.astype(np.float32))
         print('pseudo-labels:', report['pseudo'], flush=True)
     (out / 'report.json').write_text(json.dumps(report, indent=1))
 

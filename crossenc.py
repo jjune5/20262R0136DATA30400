@@ -37,12 +37,15 @@ def parse():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--name', required=True)
     p.add_argument('--model', default='microsoft/deberta-v3-large')
+    p.add_argument('--tokenizer', default=None, help='tokenizer (and token cache) to use when --model is a fine-tuned\n'
+                   'checkpoint of another model, e.g. answerdotai/ModernBERT-large')
     p.add_argument('--cands', required=True, help='first_stage.py run (cands_<set>.npz)')
     p.add_argument('--protocol', default='dev', choices=['dev', 'all'])
     p.add_argument('--no-doc-reviews', action='store_true', help='plain reranker: product text only')
-    p.add_argument('--p-seen', type=float, default=0.4)
+    p.add_argument('--p-seen', type=float, default=0.5)
     p.add_argument('--no-dates', action='store_true', help='do not write the month of a review in front of it')
-    p.add_argument('--mrev', type=int, default=3, help='known reviews shown per product when scoring')
+    p.add_argument('--mrev', type=int, default=3, help='known reviews shown per product when scoring the test queries')
+    p.add_argument('--mrev-held', type=int, default=2, help='the same for held-out sets (a divided instance has two)')
     p.add_argument('--init', default=None)
     p.add_argument('--epochs', type=int, default=2)
     p.add_argument('--batch', type=int, default=4, help='queries per step')
@@ -56,7 +59,7 @@ def parse():
     p.add_argument('--eval-depth', type=int, default=20)
     p.add_argument('--eval-n', type=int, default=500, help='queries per set in the per-epoch check')
     p.add_argument('--score-depth', type=int, default=30)
-    p.add_argument('--score-sets', default='dev5,seen3,dev3,val5')
+    p.add_argument('--score-sets', default=None, help="default: dev5,seen3,dev3,val5,val3 (protocol dev) or test (all)")
     p.add_argument('--score-only', action='store_true')
     p.add_argument('--load', default=None, help='with --score-only: run whose checkpoint is used (default: --name)')
     p.add_argument('--shard', default=None, help='i/n: score only every n-th query starting at i (parallel scoring)')
@@ -65,6 +68,8 @@ def parse():
     p.add_argument('--grad-ckpt', action='store_true')
     p.add_argument('--bench', type=int, default=0)
     p.add_argument('--limit', type=int, default=0, help='pilot runs: train on a random subset of N queries')
+    p.add_argument('--easy-steps', type=int, default=0, help='curriculum for a backbone without reranking training: during\n'
+                   'the first N steps part of the negatives are random products (share 0.75 -> 0)')
     p.add_argument('--save-every', type=int, default=500, help='steps between resumable checkpoints (ckpt.pt)')
     p.add_argument('--resume', action='store_true', help='continue from ckpt.pt of this run')
     p.add_argument('--chunk', type=int, default=0, help='forward a step in length-sorted chunks of this many sequences')
@@ -75,6 +80,9 @@ def parse():
 
 def main():
     args = parse()
+    if args.score_sets is None:
+        args.score_sets = 'dev5,seen3,dev3,val5,val3' if args.protocol == 'dev' else 'test'
+    assert args.eval_depth >= 10, '--eval-depth must be at least 10 (the per-epoch check reads Recall@10)'
     M.seed_all(args.seed)
     out = M.EXP / args.name
     out.mkdir(parents=True, exist_ok=True)
@@ -94,8 +102,8 @@ def main():
     gold = M.gold_rows(catalog, train)
     P = M.Protocol(n_train, args.protocol)
 
-    tok = AutoTokenizer.from_pretrained(args.model)
-    tag = M.tok_tag(args.model)
+    tok = AutoTokenizer.from_pretrained(args.tokenizer or args.model)
+    tag = M.tok_tag(args.tokenizer or args.model)
     reviews = M.review_tokens(tok, tag, train, test)
     fields = M.product_tokens(tok, tag, catalog)
     bos, sep_id, eos, pad_id = M.specials(tok)
@@ -165,10 +173,22 @@ def main():
                                                                    ignore_mismatched_sizes=True).cuda()
         assert all(w.dtype == torch.float32 for w in model.parameters())
         use_types = getattr(model.config, 'type_vocab_size', 0) >= 2
+        longest = len(bos) + args.qlen + 1 + args.dlen + (1 + args.rlen if use_rev else 0) + len(eos)
+        positions = getattr(model.config, 'max_position_embeddings', 0)
+        if getattr(model.config, 'position_biased_input', True) and 0 < positions < 2048:   # absolute positions
+            margin = 2 if 'roberta' in model.config.model_type else 0      # RoBERTa-style position ids start at 2
+            assert longest <= positions - margin, f'inputs reach {longest} tokens, the model has {positions} positions: ' \
+                                                  f'lower --qlen / --dlen / --rlen'
         if args.grad_ckpt:
             model.gradient_checkpointing_enable()
+        def load_weights(path):
+            state = torch.load(path, map_location='cuda', weights_only=True)
+            trained_on = state.get('args', {}).get('protocol', 'dev')
+            assert args.protocol == 'all' or trained_on == 'dev', f'{path} was trained on every label (protocol all)'
+            model.load_state_dict(state['model'])
+
         if args.init:
-            model.load_state_dict(torch.load(args.init, map_location='cuda', weights_only=True)['model'])
+            load_weights(args.init)
             say('initialised from', args.init)
 
         def forward_chunk(seqs, types):
@@ -198,16 +218,19 @@ def main():
         if name == 'test':
             rows = np.arange(n_train, n_queries)
             return rows, [M.ALL5] * len(rows), store_all
+        assert args.protocol == 'dev', f'{name} is a held-out set: under protocol all its labels are training data'
         rows, keep = {'dev5': (P.dev, None), 'val5': (P.val, None), 'seen3': (P.seen_rows, P.seen_query),
                       'dev3': (P.dev, P.dev3), 'val3': (P.val, P.val3)}[name]
         keep = [M.ALL5] * len(rows) if keep is None else [tuple(int(x) for x in k) for k in keep]
         return rows, keep, store_fit
 
     def shown(d_row, store):
-        """Known reviews shown at scoring time: the first --mrev usable reviews of the stored instance.
-        For the test queries every review of every training instance is usable."""
-        usable = M.ALL5 if store is store_all else keep_of[int(d_row)]
-        return usable[:args.mrev]
+        """Known reviews shown at scoring time: the first --mrev usable reviews of the stored instance
+        (test queries: every review of every training instance is usable). Held-out sets show at most
+        --mrev-held, so that a divided instance (two store reviews) looks like every other candidate."""
+        if store is store_all:
+            return M.ALL5[:args.mrev]
+        return keep_of[int(d_row)][:args.mrev_held]
 
     @torch.no_grad()
     def score(name, depth, limit=0):
@@ -217,8 +240,8 @@ def main():
         c_rows, cands = load_cands(name)
         assert (c_rows == rows).all(), f'candidate rows of {name} do not match the protocol'
         picks = np.arange(len(rows))
-        if limit:
-            picks = picks[:limit]
+        if limit:      # per-epoch check: the tune half of the seen-product queries, never the confirm half
+            picks = (P.seen_tune if name == 'seen3' else picks)[:limit]
         if args.shard and not limit:
             i, n = (int(x) for x in args.shard.split('/'))
             picks = picks[i::n]
@@ -286,7 +309,7 @@ def main():
         def pick(keep, size):
             return tuple(sorted(int(x) for x in rng.choice(keep, size, replace=False)))
 
-        def sample(t, debug=False):
+        def sample(t, debug=False, easy=0.0):
             """One training group: sequences of the gold product followed by group-1 negatives."""
             qi, g = int(pair_q[t]), int(pair_d[t])
             if is_pseudo[t]:      # unlabelled query: all five reviews; the gold store instance is another instance
@@ -307,6 +330,10 @@ def main():
             pool = tr_cands[qi]
             pool = pool[pool != g]
             negatives = pool[rng.choice(len(pool), args.group - 1, replace=False)]
+            if easy > 0:       # curriculum: some negatives are random products (easy to tell apart)
+                swap = rng.random(args.group - 1) < easy
+                random_items = rng.integers(0, n_items, args.group - 1)
+                negatives = np.where(swap & (random_items != g), random_items, negatives)
             seqs, types = [], []
             for prod, shown_reviews in [(g, pos)] + [(int(p_), None) for p_ in negatives]:
                 if shown_reviews is None:   # negative: reviews of its own labelled instance, if it has one
@@ -378,8 +405,10 @@ def main():
             resumed = None
             for i in range(start, steps_per_epoch):
                 seqs, types = [], []
+                step = (epoch - 1) * steps_per_epoch + i
+                easy = 0.75 * max(0.0, 1.0 - step / args.easy_steps) if args.easy_steps else 0.0
                 for t in order[i * args.batch:(i + 1) * args.batch]:
-                    s, t_ = sample(t)
+                    s, t_ = sample(t, easy=easy)
                     seqs += s
                     types += t_
                 logits = forward(seqs, types).view(args.batch, args.group)
@@ -418,7 +447,7 @@ def main():
         say(f'training time {(time.time() - started) / 60:.1f} min')
     else:
         source = M.EXP / (args.load or args.name)
-        model.load_state_dict(torch.load(source / 'last.pt', map_location='cuda', weights_only=True)['model'])
+        load_weights(source / 'last.pt')
 
     summary = {}
     suffix = '' if not args.shard else '_' + args.shard.replace('/', 'of')

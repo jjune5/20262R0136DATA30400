@@ -106,6 +106,8 @@ class Protocol:
         self.mode, self.n_train = mode, n_train
         self.fit, self.dev, self.val = splits(n_train)
         self.seen_rows, self.seen_store, self.seen_query = seen_split(self.fit)
+        # positions inside seen_rows: weights are tuned on one half and confirmed on the other
+        self.seen_tune, self.seen_conf = np.arange(0, len(self.seen_rows), 2), np.arange(1, len(self.seen_rows), 2)
         self.dev3, self.val3 = three_of_five(self.dev, 45), three_of_five(self.val, 46)
         allowed = {}
         if mode == 'dev':
@@ -157,7 +159,7 @@ def _cached(path, build):
             return Ragged(z['flat'], z['offsets'])
     ragged = build()
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.stem + '.tmp.npz')
+    tmp = path.with_name(f'{path.stem}.{os.getpid()}.tmp.npz')    # per process: two jobs may build the same cache
     np.savez(tmp, flat=ragged.flat, offsets=ragged.offsets)
     tmp.replace(path)
     return ragged

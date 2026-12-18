@@ -120,7 +120,7 @@ Models cached under ~/.cache are lost when the notebook stops and are downloaded
 - `fuse.py --weights <run>` now works without `--final`, so weights tuned on dev can be reused for a first
   stage trained on all labels.
 
-## Session 2026-12-18 (shared A100 server, at most 2 GPUs)
+## Session 2026-12-18 (shared A100 server; at most 2 GPUs, 4 from 10:05 UTC)
 
 Deadline 2026-12-19 23:59 KST. Work moved from the SageMaker L4 notebook to a shared A100-80GB server
 (Python 3.11, torch 2.15, transformers 5.27). Outputs of the earlier sessions are not on this machine,
@@ -149,7 +149,7 @@ supervised training stage is listed and contains no Amazon data; self-supervised
 | Role | Used | Size | Training data (source) |
 |---|---|---:|---|
 | bi-encoder | `intfloat/e5-large` (v1) | 335M | CCPairs (Reddit, StackExchange, Wikipedia, S2ORC, Common Crawl title-passage, news, SimpleWiki, GooAQ, WikiHow, Yahoo Answers) + MS MARCO, NQ, NLI (E5 paper) |
-| cross-encoder | `answerdotai/ModernBERT-large` | 396M | masked-LM pre-training only (web documents, code, scientific text); no fine-tuning |
+| cross-encoder | `tomaarsen/reranker-ModernBERT-large-gooaq-bce` | 396M | `answerdotai/ModernBERT-large` (masked-LM pre-training on web documents, code, scientific text) fine-tuned on GooAQ question-answer pairs only (weights differ from the base by 1.4% relative L2) |
 | cross-encoder (alternative) | `microsoft/deberta-v3-large` | 435M | replaced-token-detection pre-training only (Wikipedia, BookCorpus, CC-News, Stories, OpenWebText) |
 
 Rejected because Amazon reviews / Amazon QA are named in their training data: `BAAI/bge-*` (v1.5, m3,
@@ -204,3 +204,73 @@ the bonus cannot tell the two kinds of query apart, which is what the reranker w
 Cross-encoder speed, 4 queries x 12 candidates per step, mean 434 tokens (GPU shared with a bi-encoder run):
 `microsoft/deberta-v3-large` 7.5 s/step with gradient checkpointing (out of memory without it),
 `answerdotai/ModernBERT-large` 1.64 s/step, peak 45.7 GB. ModernBERT-large is used.
+
+Rerankers, second check (adversarial verification of the first list). Confirmed without Amazon data in any
+documented stage: `naver/trecdl22-crossencoder-electra` and `-debertav3` (MS MARCO only), `castorini/monobert-large-msmarco`,
+`google/electra-large-discriminator`, `microsoft/deberta-v3-large`, `Alibaba-NLP/gte-en-mlm-large` (MLM on c4-en).
+Open point for `answerdotai/ModernBERT-large`: its paper names the kinds of pre-training text but gives no dataset
+list, so "no Amazon text in pre-training" cannot be shown from primary sources; nothing documented says it was
+fine-tuned on Amazon product data, which is what the rule forbids. Kept as the main reranker with this note; a
+reranker on the fully documented ELECTRA-large MS MARCO checkpoint (512 tokens) is trained as the alternative.
+
+### First stage with `intfloat/e5-large` (v1)
+
+`be1_d192`: list-wise loss + 0.5 L_view, 7 hard negatives refreshed every epoch, 512 / 192 tokens, dev protocol.
+
+| Epoch | dev5 | val5 | seen3 (dense only) | dev3 | twin probe |
+|---|---:|---:|---:|---:|---:|
+| 1 | 0.7120 | 0.6900 | 0.6070 | 0.5960 | 0.5465 |
+| 2 | 0.7380 | 0.7265 | 0.6610 | 0.6400 | 0.5835 |
+
+Product text at 256 instead of 192 tokens, epoch 1: dev5 0.704 / val5 0.702 / seen3 0.612 (no measurable
+difference; stopped after that epoch).
+
+`fs1_e2` = epoch-2 vectors + BM25 + twin bonus. Weights tuned on the tune half of seen3 and dev3:
+alpha 0.2 (BM25), delta 2, k 32, rho 0.16 per year.
+
+| Variant | dev5 | val5 | seen3 (confirm half) | val3 | mix (confirm) | Kaggle public |
+|---|---:|---:|---:|---:|---:|---:|
+| dense only | 0.7390 | | | | | 0.75506 |
+| dense + BM25 (no twin) | 0.7550 | 0.7540 | 0.6560 | 0.6535 | 0.6546 | 0.76543 |
+| + twin bonus without dates (delta 4, k 32) | | | | | | 0.78749 |
+| + twin bonus with date penalty | 0.7230 | 0.7055 | 0.7950 | 0.6060 | 0.6911 | **0.81055** |
+
+The order of the four variants on Kaggle is the order the simulated mixture predicted, and the date penalty is
+worth 2.3 points on the leaderboard. The bonus still costs 3-5 points on unseen-product queries (dev5, val3).
+Candidate recall of the fused list: dev5 R@50 0.912 / R@100 0.955, seen3 R@50 0.918 / R@100 0.952.
+
+### Reranker pilots (3,000 training queries, 1 epoch, candidates of the stopped v2 run: debugging only)
+
+- Raw `answerdotai/ModernBERT-large` and raw `Alibaba-NLP/gte-en-mlm-large` (with a 300-step curriculum of
+  random negatives): the list-wise loss stays at ln 12 = 2.485 for all 750 steps. A masked-LM backbone does not
+  start to rank within this budget.
+- Warm start from the GooAQ reranker learns from the first 100 steps. Per-epoch check (depth 20, 1,000 queries
+  per set, reranker score alone):
+
+| Input | dev5 | seen3 (tune half) | dev3 | mix3 |
+|---|---:|---:|---:|---:|
+| first stage (fused) | 0.7320 | 0.7590 | 0.6280 | 0.6870 |
+| product text only | 0.7380 | 0.6900 | 0.6330 | 0.6586 |
+| + known reviews of the candidate, review months | 0.7500 | 0.7580 | 0.6520 | 0.6997 |
+
+  A reranker that reads only the product text loses 7 points on seen-product queries against the first stage
+  (it has no access to the labelled reviews); with the known reviews in the input it keeps that level and gains
+  on unseen-product queries. The main runs use this input.
+
+### Label-free data checks (counts and score quantiles only)
+
+- Products do not repeat inside the test set: the distribution of the largest review-set similarity
+  test -> test (median 0.783, 99% 0.882) equals train -> train, where all products are distinct by construction
+  (0.780 / 0.877). Propagation between test queries is therefore not available.
+- The catalog has no date or rating field and the item ids are anonymised (Spearman correlation between id
+  order and first review year: -0.009), so the product side offers no time information.
+
+### Code review of the new scripts (three independent reviewers, findings verified by a second agent)
+
+Applied: tune / confirm halves of seen3 and val3 kept out of every selection; held-out sets show at most two
+known reviews per candidate; a checkpoint trained on every label is refused by dev-protocol runs; own store entry
+of a training query masked in the candidate files; dev-protocol pseudo-labels leave out test pairs that point at
+dev / val / divided products; `--rho` crash, length check for 512-position models, token-cache race.
+Known limitation: held-out seen3 queries cannot be pseudo-labelled, so self-training is judged on dev5 / val5 and
+on the leaderboard.
+
