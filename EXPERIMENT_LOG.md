@@ -396,3 +396,17 @@ Checks of the cleaned scripts against the artifacts of the development runs:
   identical top-10 sets on 100 test queries; a short training run starts at the same loss level.
 - `final_fuse.py`: same weights (3, 1, 0.25) and held-out numbers as `ff1`; Kaggle files byte-identical to
   `ff1_allx` (0.90170) and `ff1_ensx` (0.90210).
+
+### Remaining rows of the results table (Kaggle public, 2026-12-18)
+
+Three more files of the development runs were submitted, only to fill rows of the results table of the
+report. No setting was chosen with them.
+
+| File | System | Public Recall@10 |
+|---|---|---:|
+| `be_zero` | `intfloat/e5-large` without fine-tuning, dense only | 0.49974 |
+| `fs_all/twin_nodate` | hybrid first stage + twin bonus without the date penalty (held-out weights delta 4, k 32) | 0.80612 |
+| `fs_all/match_prior` | matching bonus + category prior, without the one-to-one term | 0.84510 |
+
+The pretrained bi-encoder is below tuned BM25 (0.60761); the review-date penalty is worth 2.2 points
+(0.80612 -> 0.82807); matching, category prior and one-to-one term add 1.1 / 0.6 / 1.0 points.

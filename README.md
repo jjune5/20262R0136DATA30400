@@ -23,7 +23,7 @@ five reviews ─┬─ BM25 (tuned)                         product text  ─┐
 |---|---|---|
 | 1 | `sparse_retrieval.py` | BM25 over title / store / features / description: field weights, bigrams, stemming, saturated query term frequency (chosen on the dev split). |
 | 2 | `biencoder.py` | Fine-tunes `intfloat/e5-large` with a list-wise softmax loss (in-batch negatives + 7 hard negatives, re-mined every epoch) and a consistency loss between two review subsets of the same instance (uses the unlabelled test reviews too). |
-| 3 | `first_stage.py` | Fuses z-scored dense and BM25 scores with a "twin" bonus: about 45% of the test products also have a labelled training instance, so a query that is close to the stored reviews of a labelled product (and close in review date) supports that product. |
+| 3 | `first_stage.py` | Fuses z-scored dense and BM25 scores with a "twin" bonus (the known-review bonus of the report): about 45% of the test products also have a labelled training instance, so a query that is close to the stored reviews of a labelled product (and close in review date) supports that product. |
 | 4 | `crossenc.py` | Fine-tunes a cross-encoder with a list-wise loss over the gold product and 11 first-stage negatives. The input also contains the known reviews of the candidate product, with the month of every review. |
 | 5 | `final_fuse.py` | Adds the first-stage features to the reranker score of the top-50 candidates (weights tuned on held-out data) and writes the Kaggle file. |
 
@@ -57,11 +57,14 @@ of the report (see the table below).
 |---|---|---:|
 | BM25, default parameters | `bm25/default/` | 0.42008 |
 | BM25, tuned | `bm25/` | 0.60761 |
+| Bi-encoder, pretrained only (no fine-tuning) | `be_zero/` | 0.49974 |
 | Bi-encoder fine-tuned with the list-wise loss (dense retrieval) | `be_all/` | 0.77480 |
 | + BM25 (hybrid first stage) | `fs_all/no_twin/` | 0.78799 |
-| + twin bonus, weights tuned on held-out data | `fs_all/hinge/` | 0.82807 |
-| twin bonus as one-to-one matching | `fs_all/match/` | 0.83865 |
-| + category prior, + one-to-one term over all products (final first stage) | `fs_all/` | 0.85507 |
+| + twin bonus without the review-date penalty | `fs_all/twin_nodate/` | 0.80612 |
+| + twin bonus with the date penalty, weights tuned on held-out data | `fs_all/hinge/` | 0.82807 |
+| twin bonus as mutual matching | `fs_all/match/` | 0.83865 |
+| + category prior | `fs_all/match_prior/` | 0.84510 |
+| + one-to-one term over all products (final first stage) | `fs_all/` | 0.85507 |
 | + cross-encoder reranker on the top-50 | `final_single/` | 0.90170 |
 | + second reranker, scores averaged (**final submission**) | `final/` | **0.90210** |
 
