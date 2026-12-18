@@ -64,7 +64,7 @@ def parse():
 class Encoder(torch.nn.Module):
     def __init__(self, name, pool):
         super().__init__()
-        self.backbone = AutoModel.from_pretrained(name)
+        self.backbone = AutoModel.from_pretrained(name, dtype=torch.float32)   # never the stored float16
         if hasattr(self.backbone, 'encoder') and hasattr(self.backbone, 'decoder'):  # T5-style: encoder only
             self.backbone = self.backbone.encoder
         self.pool = pool

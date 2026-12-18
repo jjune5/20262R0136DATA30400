@@ -119,3 +119,88 @@ Models cached under ~/.cache are lost when the notebook stops and are downloaded
   dev R@10 (0.639) with 4,000 pairs and 1 epoch, so ce2 = MiniLM-L12 on c2 candidates, fit only, 2 epochs.
 - `fuse.py --weights <run>` now works without `--final`, so weights tuned on dev can be reused for a first
   stage trained on all labels.
+
+## Session 2026-12-18 (shared A100 server, at most 2 GPUs)
+
+Deadline 2026-12-19 23:59 KST. Work moved from the SageMaker L4 notebook to a shared A100-80GB server
+(Python 3.11, torch 2.15, transformers 5.27). Outputs of the earlier sessions are not on this machine,
+so every stage is rebuilt here. New scripts: `biencoder.py` (first-stage retrieval), `first_stage.py`
+(candidate fusion), `crossenc.py` (reranking), `final_fuse.py`, `data_diagnostics.py`.
+Lecture terms are used below; anything that is not in the lectures is marked "(not a lecture technique)".
+
+### Setup checks
+
+- Tuned BM25 rebuilt: dev 0.5970 / val 0.6045, identical to the 2026-11-26 numbers.
+- Kaggle (course competition) reachable through the MCP endpoint; best earlier public score 0.78084
+  ("E5-large + BM25 + similar training reviews", 2026-12-17; that code was never committed and the exact
+  checkpoint is unknown, see the model check below).
+- Data facts (`data_diagnostics.py`, counts only): all 199,290 reviews are distinct texts (no review is
+  shared between two instances or between train and test); every instance has exactly 5 reviews;
+  19,837 of 50,000 products have no description, 1,229 no features; product text is cut at 192 tokens
+  for 70% of the products; review order inside an instance is not chronological.
+
+### Pretrained models: which ones satisfy "not fine-tuned on Amazon product data"
+
+47 embedding models and 39 rerankers / backbones / generators were checked against their papers, model cards
+and data configs (web research, nothing was run). Rule applied: a model is usable only if every contrastive or
+supervised training stage is listed and contains no Amazon data; self-supervised pre-training on generic text
+(BERT-style) is accepted.
+
+| Role | Used | Size | Training data (source) |
+|---|---|---:|---|
+| bi-encoder | `intfloat/e5-large` (v1) | 335M | CCPairs (Reddit, StackExchange, Wikipedia, S2ORC, Common Crawl title-passage, news, SimpleWiki, GooAQ, WikiHow, Yahoo Answers) + MS MARCO, NQ, NLI (E5 paper) |
+| cross-encoder | `answerdotai/ModernBERT-large` | 396M | masked-LM pre-training only (web documents, code, scientific text); no fine-tuning |
+| cross-encoder (alternative) | `microsoft/deberta-v3-large` | 435M | replaced-token-detection pre-training only (Wikipedia, BookCorpus, CC-News, Stories, OpenWebText) |
+
+Rejected because Amazon reviews / Amazon QA are named in their training data: `BAAI/bge-*` (v1.5, m3,
+reranker-v2-m3), `thenlper/gte-*`, `Alibaba-NLP/gte-*-v1.5`, `intfloat/multilingual-e5-*`,
+`sentence-transformers/all-mpnet-base-v2`, `nomic-embed`, `SFR-Embedding-Mistral`, `NV-Embed-v2`, `GritLM`,
+every Flan-T5. Not verifiable, therefore not used: **`intfloat/e5-large-v2`** (its author states that the v2
+checkpoints were pre-trained on "larger quantity and more diverse text pair datasets" that are not listed; the
+sibling multilingual E5 lists Amazon reviews), GTR / Sentence-T5, mxbai, Arctic-Embed, Qwen embeddings.
+Consequence: two runs with `e5-large-v2` were stopped after one epoch and the first stage was restarted with
+`e5-large` v1. `intfloat/e5-mistral-7b-instruct` passes the rule but does not fit 2 GPUs and the deadline.
+
+### Evaluation protocol (new)
+
+dev (1,000) and val (2,000) stay as before; they only contain products without a labelled instance
+("unseen" products), so as a validation set they are not a proxy of the test distribution (about 45% of the
+test queries ask for a product with a labelled instance). To measure that part locally, 2,000 fit instances
+are divided (`matchlib.Protocol`): 2 reviews stay labelled (the product's "store" instance), the other 3
+reviews are a held-out query `seen3` whose gold product owns a store instance. `dev3` / `val3` are 3-review
+subsets of the dev / val queries (same query size, unseen products). Selection metric for anything that uses
+the store: `mix3 = 0.45 * R@10(seen3) + 0.55 * R@10(unseen3)`; dev5 / val5 remain the comparison with
+earlier runs. BM25 on these sets: seen3 0.490, dev3 0.486, val3 0.483 (equally hard), dev5 0.597.
+
+### Review dates identify the product (label-free check)
+
+Random 3|2 split of the reviews of one training instance versus 2 reviews of another product of the same
+leaf category: the absolute gap between the median review dates separates the two cases with AUC 0.82
+(median gap 0.45 years for the same product, 2.45 years for another product; rating gap AUC 0.56).
+Used in two places: date penalty on the twin similarity (`first_stage.py --rho`) and the month of each
+review written in front of it in the reranker input (`crossenc.py`, on by default).
+
+### Results
+
+R@10. "twin" = label propagation from the nearest labelled review sets (see "Twin signal" above).
+
+| Run | Setting | dev5 | val5 | seen3 | dev3 | Kaggle public |
+|---|---|---:|---:|---:|---:|---:|
+| bm25 | tuned BM25 (rebuilt) | 0.5970 | 0.6045 | 0.4900 | 0.4860 | 0.60761 |
+| e5-large-v2, zero-shot | no fine-tuning, 512 / 192 tokens (not usable, see model check) | 0.5450 | 0.5565 | 0.4655 | 0.4510 | |
+| e5-large-v2, 1 epoch, L_sup | list-wise loss, 7 hard negatives (stopped) | 0.6950 | 0.7055 | 0.6250 | 0.5900 | |
+| e5-large-v2, 1 epoch, L_sup + 0.5 L_view | + consistency term on train and test review sets (stopped) | 0.7100 | 0.6980 | 0.6090 | 0.6010 | |
+
+Twin-channel R@10 of the two stopped runs (a held-out 3-review query has to find its own 2-review store entry
+among 17,000): 0.510 without L_view, 0.5625 with L_view. The consistency term improves query-to-query
+similarity; its effect on query-to-product retrieval is inside the noise (standard error about 1.4 points on dev).
+
+Pilot first stage on the stopped `e5-large-v2` checkpoint (used only to debug the reranker, never submitted):
+dense + 0.3 BM25 gives dev5 0.759 / val5 0.745; twin bonus without dates mix3 0.663 (seen3 0.702, unseen3 0.632);
+with the date penalty rho = 0.08 per year mix3 0.691 (seen3 0.767, unseen3 0.629); no twin 0.650 (0.653 / 0.648).
+The fixed bonus costs unseen-product queries 2-3 points (dev5 0.759 -> 0.732) while it adds 11 points on seen3:
+the bonus cannot tell the two kinds of query apart, which is what the reranker with known reviews is for.
+
+Cross-encoder speed, 4 queries x 12 candidates per step, mean 434 tokens (GPU shared with a bi-encoder run):
+`microsoft/deberta-v3-large` 7.5 s/step with gradient checkpointing (out of memory without it),
+`answerdotai/ModernBERT-large` 1.64 s/step, peak 45.7 GB. ModernBERT-large is used.
