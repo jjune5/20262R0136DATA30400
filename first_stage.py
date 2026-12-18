@@ -104,6 +104,8 @@ def main():
     out = M.EXP / args.name
     out.mkdir(parents=True, exist_ok=True)
     run = M.EXP / args.dense
+    trained_on = json.loads((run / 'metrics.json').read_text())['protocol']
+    assert trained_on == args.protocol, f'{args.dense} is a protocol {trained_on} run'
 
     def load(name):
         return torch.from_numpy(np.load(run / name).astype(np.float32))

@@ -142,8 +142,10 @@ def main():
 
     def load_weights(path):
         state = torch.load(path, map_location='cuda', weights_only=True)
-        trained_on = state.get('args', {}).get('protocol', 'dev')
-        assert args.protocol == 'all' or trained_on == 'dev', f'{path} was trained on every label (protocol all)'
+        trained = state['args']
+        assert args.protocol == 'all' or trained['protocol'] == 'dev', f'{path} was trained on every label (protocol all)'
+        for key in ('model', 'tokenizer', 'qlen', 'dlen', 'rlen'):
+            assert trained[key] == getattr(args, key), f'{path} was trained with --{key} {trained[key]}'
         model.load_state_dict(state['model'])
 
     def forward_chunk(seqs):

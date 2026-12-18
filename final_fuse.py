@@ -117,7 +117,7 @@ def main():
         for row in report['grid_top'][:5]:
             print(row, flush=True)
         print('ce only:', grid[(0.0, 0.0, 0.0)], flush=True)
-    report.update(beta=beta, gamma=gamma, delta=delta)
+    report.update(beta=beta, gamma=gamma, delta=delta, depth={name: int(d['depth']) for name, d in data.items()})
     print('weights: beta', beta, 'gamma', gamma, 'delta', delta, flush=True)
 
     final = {}
