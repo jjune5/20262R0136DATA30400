@@ -438,3 +438,10 @@ were skipped, and the first stage and the final fusion chose the same weights as
 mix .7751). The written file has the same top-1 product for all 19,858 queries and the same top-10 set for 19,834
 (99.88%); the rest are swaps of near-tied candidates (reranker scores differ by about 1e-3 with the batch
 composition). Not submitted: Recall@10 can differ only on those 24 queries.
+
+### Final submission (2026-12-19)
+
+The file of the full retraining (public 0.90472) is the final submission, and its models are the released
+checkpoints. The report quotes its held-out numbers; the component rows of the Kaggle table stay those of the
+development run. Reranking depth with these models (confirm mix, weights re-tuned per depth): 20 -> 0.7563,
+30 -> 0.7673, 50 -> 0.7840.

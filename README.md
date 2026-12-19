@@ -68,13 +68,13 @@ of the report (see the table below).
 | + category prior | `fs_all/match_prior/` | 0.84510 |
 | + one-to-one term over all products (final first stage) | `fs_all/` | 0.85507 |
 | + cross-encoder reranker on the top-50 | `final_single/` | 0.90170 |
-| + second reranker, scores averaged (**final submission**) | `final/` | **0.90210** |
+| + second reranker, scores averaged | `final/` | 0.90210 |
+| same system, full run of `run_all.sh` from a fresh clone (**final submission**) | `final/` | **0.90472** |
 
 Every file is `outputs/exp/<folder>/2023250160_final.csv`. `final_single/` (and `be_zero/`, the pretrained
 bi-encoder without fine-tuning) are written only with `ABLATION=1`.
-The scores above are those of the development runs. A full retraining of a fresh clone with `run_all.sh` (same
-seeds) wrote a `final/` file that scored **0.90472**; GPU training is not bit-exact, so its tuned fusion weights
-and its file differ slightly from the development run.
+The last row is the submitted file; the rows above it are files of an earlier development run with the same recipe and
+seeds. GPU training is not bit-exact, so the tuned fusion weights and the file differ slightly from run to run.
 
 ## Pretrained models
 
