@@ -5,8 +5,7 @@ DATA304 (2026 Fall) final project. Multi-stage ranking pipeline: tuned BM25 + fi
 
 ## How to reproduce
 
-Requirements: Linux, Python 3.11, an NVIDIA GPU with at least 50 GB of memory (developed on A100 80 GB),
-about 40 GB of free disk space. The two pretrained models are downloaded from the Hugging Face Hub on first use.
+Requirements: Linux, Python 3.11, an NVIDIA GPU, about 40 GB of free disk space. The two pretrained models are downloaded from the Hugging Face Hub on first use.
 
 ```bash
 # 1. environment
@@ -17,12 +16,10 @@ pip install -r requirements.txt
 mkdir -p data
 
 # 3. run everything (training + inference)
-bash run_all.sh                     # one GPU
-GPUS="0 1 2 3" bash run_all.sh      # or several GPUs in parallel
+bash run_all.sh
 ```
 
 - Output: `outputs/exp/final/2023250160_final.csv` (the Kaggle file). Logs: `outputs/logs/`.
-- Time: 5 h 50 min on four A100 GPUs for the full run.
 - A finished step leaves `outputs/exp/<step>/done` and is skipped when the script is started again, so an
   interrupted run continues where it stopped.
 - Seeds are fixed to 42. GPU training is not bit-exact, so a retrained pipeline differs slightly from the
