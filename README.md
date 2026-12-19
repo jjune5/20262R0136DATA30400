@@ -27,7 +27,9 @@ bash run_all.sh
 
 ### Without training (trained models)
 
-Download [`trained_models.tar`](https://drive.google.com/file/d/1nYMZvEnc3AysmSc04nWWugljDMVP1oOP/view?usp=sharing)
+Trained model weights (Google Drive): https://drive.google.com/file/d/1nYMZvEnc3AysmSc04nWWugljDMVP1oOP/view?usp=sharing
+
+Download `trained_models.tar` from the link above
 (3.6 GB; the two fine-tuned cross-encoders and the embeddings of the fine-tuned bi-encoders), unpack it and run
 the same script. The training steps are then skipped and only inference runs.
 
