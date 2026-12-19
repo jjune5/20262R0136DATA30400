@@ -25,6 +25,19 @@ bash run_all.sh
 - Seeds are fixed to 42. GPU training is not bit-exact, so a retrained pipeline differs slightly from the
   submitted file (two full runs scored 0.90210 and 0.90472).
 
+### Without training (trained models)
+
+Download [`trained_models.tar`](https://drive.google.com/file/d/1nYMZvEnc3AysmSc04nWWugljDMVP1oOP/view?usp=sharing)
+(3.6 GB; the two fine-tuned cross-encoders and the embeddings of the fine-tuned bi-encoders), unpack it and run
+the same script. The training steps are then skipped and only inference runs.
+
+```bash
+mkdir -p outputs/exp && tar -xf trained_models.tar -C outputs/exp
+bash run_all.sh
+```
+
+sha256: `d4f54d4977b6d102944225e59edb6572fedaab18c7bfebf0ceccabe08ae43154`
+
 ## Files
 
 | File | Step |
